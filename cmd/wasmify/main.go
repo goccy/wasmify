@@ -1889,6 +1889,10 @@ func cmdParseHeaders(args []string) error {
 		// conflict.
 		headerGroups = [][]string{headerFiles}
 	}
+	// namedHeaders are the headers the user listed by name (--header or
+	// bridge.CustomBridgeHeaders), which must not silently drop out of the
+	// batches; namedBy is where they were listed, for the error.
+	namedHeaders, namedBy := headerFiles, "--header"
 	if len(headerFiles) == 0 {
 		if b == nil {
 			return fmt.Errorf("no --header specified and build.json not found. Run 'wasmify generate-build' first or specify --header")
@@ -1911,6 +1915,20 @@ func cmdParseHeaders(args []string) error {
 		if len(headerFiles) == 0 {
 			return fmt.Errorf("no project headers found in build dependency files. Run 'wasmify validate-build' to ensure build artifacts exist")
 		}
+		if bridge != nil && len(bridge.CustomBridgeHeaders) > 0 {
+			customHeaders, records, err := resolveCustomBridgeHeaders(outDir, bridge.CustomBridgeHeaders)
+			if err != nil {
+				return err
+			}
+			headerFiles, headerGroups = addCustomBridgeHeaders(headerFiles, headerGroups, customHeaders)
+			// Their declarations record the path as declared, which the
+			// bridge compile resolves against the config dir.
+			runBatchRecords = records
+			namedHeaders, namedBy = customHeaders, "bridge.CustomBridgeHeaders"
+			fmt.Fprintf(os.Stderr, "[parse-headers] Custom bridge headers (from CustomBridgeHeaders): %d files\n", len(customHeaders))
+		}
+	} else if bridge != nil && len(bridge.CustomBridgeHeaders) > 0 {
+		fmt.Fprintf(os.Stderr, "[parse-headers] warn: bridge.CustomBridgeHeaders is ignored with --header; list them as --header too\n")
 	}
 
 	// Collect compile flags from build.json
@@ -2005,14 +2023,11 @@ func cmdParseHeaders(args []string) error {
 		// own. For discovered headers that is a skip; a header the user
 		// named must not vanish from api-spec.json without a word.
 		checkNamedHeadersBatched := func(batches [][]string) error {
-			if !explicitHeaders {
-				return nil
-			}
-			if missing := headersMissingFromBatches(headerFiles, batches); len(missing) > 0 {
+			if missing := headersMissingFromBatches(namedHeaders, batches); len(missing) > 0 {
 				for i, h := range missing {
 					missing[i] = runBatchRecords[h]
 				}
-				return fmt.Errorf("--header: does not compile with the build's flags: %s", strings.Join(missing, ", "))
+				return fmt.Errorf("%s: does not compile with the build's flags: %s", namedBy, strings.Join(missing, ", "))
 			}
 			return nil
 		}
@@ -2416,6 +2431,57 @@ func parseDependencyFile(path string) []string {
 func isHeaderFile(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".h" || ext == ".hpp" || ext == ".hxx"
+}
+
+// resolveCustomBridgeHeaders resolves each bridge.CustomBridgeHeaders entry
+// against the config dir, as for CustomBridgeSources, to the canonical path
+// the umbrella includes, and maps that path to the entry as declared: the
+// name its declarations record as SourceFile.
+func resolveCustomBridgeHeaders(configDir string, entries []string) ([]string, map[string]string, error) {
+	headers := make([]string, 0, len(entries))
+	records := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		path := entry
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(configDir, path)
+		}
+		abs, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bridge.CustomBridgeHeaders: %q: %w", entry, err)
+		}
+		// Caught here, as for --header: the umbrella merge would only report
+		// that it "does not compile".
+		if fi, err := os.Stat(abs); err != nil {
+			return nil, nil, fmt.Errorf("bridge.CustomBridgeHeaders: %q: %w", entry, err)
+		} else if fi.IsDir() {
+			return nil, nil, fmt.Errorf("bridge.CustomBridgeHeaders: %q: is a directory", entry)
+		}
+		// Two spellings of one header: the first one's record wins.
+		if _, dup := records[abs]; dup {
+			continue
+		}
+		headers = append(headers, abs)
+		records[abs] = filepath.Clean(entry)
+	}
+	return headers, records, nil
+}
+
+// addCustomBridgeHeaders adds the custom headers as one more header group,
+// as if a compile step had included them together, so the umbrella merge
+// batches them with the discovered headers when they compile together. A
+// header the .d files already listed is not added to the file list twice.
+func addCustomBridgeHeaders(headerFiles []string, headerGroups [][]string, custom []string) ([]string, [][]string) {
+	seen := make(map[string]bool, len(headerFiles))
+	for _, h := range headerFiles {
+		seen[h] = true
+	}
+	for _, h := range custom {
+		if !seen[h] {
+			seen[h] = true
+			headerFiles = append(headerFiles, h)
+		}
+	}
+	return headerFiles, append(headerGroups, custom)
 }
 
 // generateUmbrellaHeader creates a temporary .h file that #includes all target headers.
