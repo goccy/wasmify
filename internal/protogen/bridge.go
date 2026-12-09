@@ -947,6 +947,14 @@ public:
     }
 };
 
+// The object a null handle stands for where a default-constructible class
+// is taken by value or by const reference: a default-constructed one.
+template <typename T>
+static const T& wasmify_default_object() {
+    static const T* const object = new T();
+    return *object;
+}
+
 // Read handle ptr from a submessage (field 1 = uint64)
 static uint64_t read_handle_ptr(ProtoReader& reader) {
     ProtoReader sub = reader.read_submessage();
@@ -3819,16 +3827,40 @@ func handleArgExpr(p apispec.Param, varName, castType, constQual string) string 
 		return fmt.Sprintf("std::unique_ptr<%s>(reinterpret_cast<%s*>(%s))", inner, inner, varName)
 	}
 
+	// A null handle has no object to dereference. Where the callee only
+	// reads the argument (by value or by const reference) and the class
+	// can be default-constructed, null stands for a default-constructed
+	// object, which is also the only argument a caller has for a class
+	// that exports no constructor (an options struct, typically).
+	nullIsDefault := isDefaultConstructibleClass(castType)
+
 	switch {
 	case isRvalRef:
 		return fmt.Sprintf("std::move(*reinterpret_cast<%s%s*>(%s))", constQual, castType, varName)
 	case p.Type.IsRef:
+		if nullIsDefault && constQual != "" {
+			return fmt.Sprintf("(%s != 0 ? *reinterpret_cast<const %s*>(%s) : wasmify_default_object<%s>())", varName, castType, varName, castType)
+		}
 		return fmt.Sprintf("*reinterpret_cast<%s%s*>(%s)", constQual, castType, varName)
 	case p.Type.IsPointer:
 		return fmt.Sprintf("reinterpret_cast<%s%s*>(%s)", constQual, castType, varName)
 	default:
+		if nullIsDefault {
+			return fmt.Sprintf("(%s != 0 ? std::move(*reinterpret_cast<%s%s*>(%s)) : %s())", varName, constQual, castType, varName, castType)
+		}
 		return fmt.Sprintf("std::move(*reinterpret_cast<%s%s*>(%s))", constQual, castType, varName)
 	}
+}
+
+// isDefaultConstructibleClass reports whether castType names a class of the
+// spec that `T()` can construct: concrete, with an accessible default
+// constructor and no reference member.
+func isDefaultConstructibleClass(castType string) bool {
+	qual := resolveTypeName(castType)
+	if _, known := classByQualName[qual]; !known {
+		return false
+	}
+	return !classNoDefaultCtor[qual] && !classAbstract[qual]
 }
 
 // isSharedPointerType reports whether the qualified type is a shared_ptr.
