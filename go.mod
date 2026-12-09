@@ -1,10 +1,10 @@
 module github.com/goccy/wasmify
 
-go 1.25.12
+go 1.26.5
 
 require (
 	github.com/bufbuild/protocompile v0.14.1
-	github.com/goccy/wasm2go v0.6.6
+	github.com/goccy/wasm2go v0.7.0
 	google.golang.org/protobuf v1.36.11
 )
 
