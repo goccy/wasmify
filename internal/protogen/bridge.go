@@ -4074,11 +4074,7 @@ func isCallbackCandidateForBridge(c *apispec.Class) bool {
 		// default ctor are intentionally NOT auto-callback-eligible
 		// here: the explicit opt-in path (CallbackClasses below)
 		// generates forwarding ctors and is the supported way to
-		// callback-enable such classes. Auto-enabling them would
-		// also bring in any inherited `final` virtuals from
-		// partially-implemented bases, which the apispec parser
-		// does not currently flag as final and which would silently
-		// produce illegal `override` declarations on the trampoline.
+		// callback-enable such classes.
 		if classNoDefaultCtor != nil && classNoDefaultCtor[c.QualName] {
 			return isCallbackOptIn(c.QualName) && hasOverridableForOptIn(c)
 		}
@@ -4211,13 +4207,23 @@ func collectInheritedVirtuals(c *apispec.Class, pureOnly bool) []apispec.Functio
 		path[cls.QualName] = true
 		methods := disambiguateMethodNames(cls.Methods)
 		for _, m := range methods {
+			key := m.Name + "|" + overloadSortKey(m)
+			// The class nearest to c decides each slot, so these two
+			// kinds of declaration close a slot for every base above
+			// them without offering it for override:
+			//   - a `final` method, which no subclass may override;
+			//   - a non-public override, which already implements the
+			//     pure virtual of a base (the parser records non-public
+			//     methods only when they take part in virtual dispatch).
+			nonPublic := m.Access != "" && m.Access != "public"
+			if m.IsFinal || (nonPublic && !m.IsPureVirtual) {
+				seen[key] = true
+				continue
+			}
 			if !m.IsVirtual {
 				continue
 			}
 			if pureOnly && !m.IsPureVirtual {
-				continue
-			}
-			if m.Access != "" && m.Access != "public" {
 				continue
 			}
 			if isSkippedMethod(m.Name) {
@@ -4226,7 +4232,6 @@ func collectInheritedVirtuals(c *apispec.Class, pureOnly bool) []apispec.Functio
 			if m.IsRvalueRef {
 				continue
 			}
-			key := m.Name + "|" + overloadSortKey(m)
 			if seen[key] {
 				continue
 			}
@@ -4702,7 +4707,25 @@ func writeTrampolineUnwound(b *strings.Builder, ret apispec.TypeRef) {
 	case ret.IsRef:
 		b.WriteString("            __builtin_trap();\n")
 	default:
-		b.WriteString("            return {};\n")
+		// A status-or-value wrapper reports the unwinding as its error,
+		// like an error-only result does.
+		if _, ok := statusOrInnerType(ret); ok {
+			if wrapper, ok := bridgeConfig.ErrorReconstruct[matchErrorTypeBase(ret)]; ok {
+				errExpr := strings.ReplaceAll(wrapper.ErrorExpr, "{err_msg}", `std::string("callback unwound")`)
+				fmt.Fprintf(b, "            return %s;\n", errExpr)
+				break
+			}
+		}
+		// Value-initialize through a name for the type: `return {};` is
+		// copy-list-initialization, which an explicit default
+		// constructor rejects, and a pointer type cannot be spelled
+		// before `()` directly.
+		if decl := trampolineReturnDecl(ret); decl != "" {
+			fmt.Fprintf(b, "            using _Unwound = %s;\n", decl)
+			b.WriteString("            return _Unwound();\n")
+		} else {
+			b.WriteString("            return {};\n")
+		}
 	}
 	b.WriteString("        }\n")
 }
@@ -5598,14 +5621,21 @@ func writeTrampolineResultRead(b *strings.Builder, t apispec.TypeRef, indent str
 		fmt.Fprintf(b, "%s    }\n", indent)
 		fmt.Fprintf(b, "%s    wasm_free(reinterpret_cast<void*>(_resp_ptr));\n", indent)
 		fmt.Fprintf(b, "%s}\n", indent)
-		if t.IsRef {
+		switch {
+		case t.IsRef:
 			// Reference return: dereference the handle pointer.
 			// Strip trailing `&` from declType so the cast becomes a
 			// pointer cast.
 			ptrType := strings.TrimSuffix(strings.TrimSpace(declType), "&") + "*"
 			fmt.Fprintf(b, "%sreturn *reinterpret_cast<%s>(_ptr);\n", indent, ptrType)
-		} else {
+		case t.IsPointer:
 			fmt.Fprintf(b, "%sreturn reinterpret_cast<%s>(_ptr);\n", indent, declType)
+		default:
+			// By-value return: the handle names an object the Go side
+			// keeps, and the caller gets a copy of it. A callback that
+			// returned no object has no value to copy.
+			fmt.Fprintf(b, "%sif (_ptr == 0) __builtin_trap();\n", indent)
+			fmt.Fprintf(b, "%sreturn *reinterpret_cast<const %s*>(_ptr);\n", indent, declType)
 		}
 	}
 }

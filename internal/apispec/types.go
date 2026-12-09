@@ -48,7 +48,10 @@ type Function struct {
 	// exactly these. The callback-trampoline generator uses this to decide
 	// which methods to forward over wasmify_callback_invoke.
 	IsPureVirtual bool `json:"is_pure_virtual,omitempty"`
-	IsRvalueRef   bool `json:"is_rvalue_ref,omitempty"` // method has && ref-qualifier
+	// IsFinal indicates a virtual method declared `final`: no class
+	// derived from the declaring one may override it.
+	IsFinal     bool `json:"is_final,omitempty"`
+	IsRvalueRef bool `json:"is_rvalue_ref,omitempty"` // method has && ref-qualifier
 	// IsConstructor is true when this Function represents a constructor
 	// declared inside a class (CXXConstructorDecl). Constructors have no
 	// real return type; the bridge generator emits `new ClassName(args)`

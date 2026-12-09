@@ -2340,12 +2340,18 @@ func (p *Parser) parseClass(node *Node, namespace string) {
 				}
 				continue
 			}
-			if memberAccess(child) != "public" {
+			// A non-public method is recorded only when its declaration
+			// takes part in virtual dispatch. A subclass must override a
+			// protected or private pure virtual to be instantiable, and a
+			// non-public override ends the pure virtual it implements, so
+			// both decide what a subclass has to provide.
+			access := memberAccess(child)
+			if access != "public" && !declaresVirtualDispatch(child) {
 				continue
 			}
 			method := p.parseFunctionAsMethod(child, qualName)
 			if method != nil {
-				method.Access = "public"
+				method.Access = access
 				method.Comment = extractComment(child)
 				cls.Methods = append(cls.Methods, *method)
 			}
@@ -2673,12 +2679,31 @@ func (p *Parser) resolveQualName(name, currentNamespace string) string {
 	return name
 }
 
+// hasAttr reports whether the declaration carries an attribute node of the
+// given kind (e.g. "FinalAttr" for `final`, "OverrideAttr" for `override`).
+func hasAttr(node *Node, kind string) bool {
+	for i := range node.Inner {
+		if node.Inner[i].Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// declaresVirtualDispatch reports whether a method declaration says, by
+// itself, that the method is virtual: `virtual`, `= 0`, `override` or
+// `final`. An override spelled with none of them is not recognised.
+func declaresVirtualDispatch(node *Node) bool {
+	return node.IsVirtual || node.IsPure || hasAttr(node, "OverrideAttr") || hasAttr(node, "FinalAttr")
+}
+
 func (p *Parser) parseFunctionAsMethod(node *Node, className string) *apispec.Function {
 	fn := &apispec.Function{
 		Name:          node.Name,
 		QualName:      className + "::" + node.Name,
 		IsVirtual:     node.IsVirtual || node.IsPure,
 		IsPureVirtual: node.IsPure,
+		IsFinal:       hasAttr(node, "FinalAttr"),
 	}
 
 	// Check if const method from type
