@@ -2029,7 +2029,7 @@ func (p *Parser) walk(node *Node, namespace string, inTargetFile bool, parentFil
 		if e != nil {
 			e.SourceFile = normalizeSourceFile(nodeFile)
 			e.Comment = extractComment(node)
-			p.spec.Enums = append(p.spec.Enums, *e)
+			p.addEnum(*e)
 		}
 
 	case "TypedefDecl", "TypeAliasDecl":
@@ -2402,7 +2402,7 @@ func (p *Parser) parseClass(node *Node, namespace string) {
 			if child.Name != "" && !child.IsImplicit && memberAccess(child) == "public" {
 				e := p.parseEnum(child, qualName)
 				if e != nil {
-					p.spec.Enums = append(p.spec.Enums, *e)
+					p.addEnum(*e)
 				}
 			}
 		}
@@ -2742,6 +2742,25 @@ func (p *Parser) parseFunctionAsMethod(node *Node, className string) *apispec.Fu
 	}
 
 	return fn
+}
+
+// addEnum records an enum declaration. An enum may be declared more than
+// once: `enum E : int;` (an opaque declaration, which protoc writes at the
+// top of a generated header for every enum of the file) names the same enum
+// as the later `enum E : int { ... };`. The declaration that lists the
+// enumerators is the one kept, whichever comes first.
+func (p *Parser) addEnum(e apispec.Enum) {
+	for i := range p.spec.Enums {
+		existing := &p.spec.Enums[i]
+		if existing.QualName != e.QualName {
+			continue
+		}
+		if len(existing.Values) == 0 && len(e.Values) > 0 {
+			*existing = e
+		}
+		return
+	}
+	p.spec.Enums = append(p.spec.Enums, e)
 }
 
 func (p *Parser) parseEnum(node *Node, namespace string) *apispec.Enum {
