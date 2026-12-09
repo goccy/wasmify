@@ -154,18 +154,19 @@ type TypeRef struct {
 // Functions, Classes, and Enums are sorted by QualName (falling back to Name).
 // Within each Class, Methods are sorted by QualName and Fields by Name.
 // Within each Enum, Values are sorted by their numeric Value.
+//
+// Every order is total. Overloads share a QualName and enum aliases share a
+// Value, and the generators number overloads and constructors (New, New2,
+// ...) in the order they find them here. Left to an unstable sort, that
+// order followed the position of unrelated entries, so adding one method to
+// a class could swap the generated names of two overloads of another. Ties
+// are therefore broken by the signature (see functionLess) and, for enum
+// values, by name.
 func SortSpec(spec *APISpec) {
-	sort.Slice(spec.Functions, func(i, j int) bool {
-		qi, qj := spec.Functions[i].QualName, spec.Functions[j].QualName
-		if qi == "" {
-			qi = spec.Functions[i].Name
-		}
-		if qj == "" {
-			qj = spec.Functions[j].Name
-		}
-		return qi < qj
+	sort.SliceStable(spec.Functions, func(i, j int) bool {
+		return functionLess(&spec.Functions[i], &spec.Functions[j])
 	})
-	sort.Slice(spec.Classes, func(i, j int) bool {
+	sort.SliceStable(spec.Classes, func(i, j int) bool {
 		qi, qj := spec.Classes[i].QualName, spec.Classes[j].QualName
 		if qi == "" {
 			qi = spec.Classes[i].Name
@@ -177,21 +178,14 @@ func SortSpec(spec *APISpec) {
 	})
 	for idx := range spec.Classes {
 		c := &spec.Classes[idx]
-		sort.Slice(c.Methods, func(i, j int) bool {
-			qi, qj := c.Methods[i].QualName, c.Methods[j].QualName
-			if qi == "" {
-				qi = c.Methods[i].Name
-			}
-			if qj == "" {
-				qj = c.Methods[j].Name
-			}
-			return qi < qj
+		sort.SliceStable(c.Methods, func(i, j int) bool {
+			return functionLess(&c.Methods[i], &c.Methods[j])
 		})
-		sort.Slice(c.Fields, func(i, j int) bool {
+		sort.SliceStable(c.Fields, func(i, j int) bool {
 			return c.Fields[i].Name < c.Fields[j].Name
 		})
 	}
-	sort.Slice(spec.Enums, func(i, j int) bool {
+	sort.SliceStable(spec.Enums, func(i, j int) bool {
 		qi, qj := spec.Enums[i].QualName, spec.Enums[j].QualName
 		if qi == "" {
 			qi = spec.Enums[i].Name
@@ -203,10 +197,56 @@ func SortSpec(spec *APISpec) {
 	})
 	for idx := range spec.Enums {
 		e := &spec.Enums[idx]
-		sort.Slice(e.Values, func(i, j int) bool {
-			return e.Values[i].Value < e.Values[j].Value
+		sort.SliceStable(e.Values, func(i, j int) bool {
+			if e.Values[i].Value != e.Values[j].Value {
+				return e.Values[i].Value < e.Values[j].Value
+			}
+			return e.Values[i].Name < e.Values[j].Name
 		})
 	}
+}
+
+// functionLess orders functions by QualName (falling back to Name), and
+// overloads of one name by signature: fewer parameters first, then the
+// parameter types in order, the return type, and the qualifiers that can
+// still tell two overloads apart (const, static, && ref-qualifier).
+func functionLess(a, b *Function) bool {
+	qa, qb := a.QualName, b.QualName
+	if qa == "" {
+		qa = a.Name
+	}
+	if qb == "" {
+		qb = b.Name
+	}
+	if qa != qb {
+		return qa < qb
+	}
+	if len(a.Params) != len(b.Params) {
+		return len(a.Params) < len(b.Params)
+	}
+	for i := range a.Params {
+		if ta, tb := typeSpelling(a.Params[i].Type), typeSpelling(b.Params[i].Type); ta != tb {
+			return ta < tb
+		}
+	}
+	if ra, rb := typeSpelling(a.ReturnType), typeSpelling(b.ReturnType); ra != rb {
+		return ra < rb
+	}
+	for _, q := range [][2]bool{{a.IsConst, b.IsConst}, {a.IsStatic, b.IsStatic}, {a.IsRvalueRef, b.IsRvalueRef}} {
+		if q[0] != q[1] {
+			return !q[0]
+		}
+	}
+	return false
+}
+
+// typeSpelling is the spelling a type is compared by: clang's qualified
+// type, or the display name when that is not recorded.
+func typeSpelling(t TypeRef) string {
+	if t.QualType != "" {
+		return t.QualType
+	}
+	return t.Name
 }
 
 // Save writes the APISpec to api-spec.json in the given directory.
