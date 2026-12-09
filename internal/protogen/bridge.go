@@ -949,10 +949,13 @@ public:
 
 // The object a null handle stands for where a default-constructible class
 // is taken by value or by const reference: a default-constructed one.
+// A template needs C++ linkage, and this helper block is extern "C".
+extern "C++" {
 template <typename T>
 static const T& wasmify_default_object() {
     static const T* const object = new T();
     return *object;
+}
 }
 
 // Read handle ptr from a submessage (field 1 = uint64)
@@ -3943,8 +3946,23 @@ func writeServiceMethodIDs(b *strings.Builder, freeFunctions []apispec.Function,
 
 	serviceID := 0
 
+	// A service constant is named after the package (the free functions)
+	// or after a class. The two can coincide, as in a package `calculator`
+	// with a class `Calculator`, and so can two classes whose names differ
+	// only in case or underscores; a later service of an already used name
+	// gets a numeric tail, like a method constant does below.
+	usedServiceNames := make(map[string]bool)
+	uniqueServiceName := func(name string) string {
+		candidate := name
+		for n := 2; usedServiceNames[candidate]; n++ {
+			candidate = fmt.Sprintf("%s_%d", name, n)
+		}
+		usedServiceNames[candidate] = true
+		return candidate
+	}
+
 	if len(freeFunctions) > 0 {
-		svcName := strings.ToUpper(toSnakeCase(packageName))
+		svcName := uniqueServiceName(strings.ToUpper(toSnakeCase(packageName)))
 		fmt.Fprintf(b, "static const int32_t SERVICE_%s = %d;\n", svcName, serviceID)
 		for i, fn := range freeFunctions {
 			methodName := toMethodConstName(fn.Name)
@@ -3956,7 +3974,7 @@ func writeServiceMethodIDs(b *strings.Builder, freeFunctions []apispec.Function,
 
 	for _, qualName := range classNames {
 		c := handleClasses[qualName]
-		svcName := strings.ToUpper(toSnakeCase(protoMessageName(qualName)))
+		svcName := uniqueServiceName(strings.ToUpper(toSnakeCase(protoMessageName(qualName))))
 		fmt.Fprintf(b, "static const int32_t SERVICE_%s = %d;\n", svcName, serviceID)
 		methodID := 0
 		methods := filterBridgeMethods(disambiguateMethodNames(c.Methods))
