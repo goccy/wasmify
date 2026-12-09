@@ -2268,7 +2268,23 @@ func primitiveToPbType(name string) string {
 
 // disambiguateMethodNames renames overloaded methods by appending a numeric
 // suffix. Same semantics as disambiguateOverloads — overloads ranked by
-// overloadSortKey so the fewest-args variant keeps the bare name. Static
+// overloadSortKey so the fewest-args variant keeps the bare name — except
+// that a virtual overload ranks before the non-virtual ones.
+//
+// A class often pairs a virtual method with non-virtual convenience
+// overloads that forward to it:
+//
+//	virtual Status FindTable(Path path, const Table** table, const FindOptions& options);
+//	Status FindTable(Path path, const Table** table) { return FindTable(path, table, FindOptions()); }
+//
+// The virtual one is what a callback implementation overrides, under the
+// name it gets here. Ranked by parameter count alone, adding or removing a
+// convenience overload would rename the method every implementation of the
+// callback interface provides (FindTable -> FindTable2), and an
+// implementation that embeds the generated defaults would keep compiling
+// while its method is no longer called.
+//
+// Static
 // factory methods participate too: otherwise a class like
 // ParseResumeLocation that has two static FromString overloads emits only
 // the first in the proto (the second loses its rpc-name collision) while
@@ -2291,7 +2307,11 @@ func disambiguateMethodNames(methods []apispec.Function) []apispec.Function {
 			continue
 		}
 		sort.SliceStable(indices, func(a, b int) bool {
-			return overloadSortKey(result[indices[a]]) < overloadSortKey(result[indices[b]])
+			ma, mb := result[indices[a]], result[indices[b]]
+			if ma.IsVirtual != mb.IsVirtual {
+				return ma.IsVirtual
+			}
+			return overloadSortKey(ma) < overloadSortKey(mb)
 		})
 		for rank, idx := range indices {
 			if rank == 0 {
