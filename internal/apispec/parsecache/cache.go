@@ -36,7 +36,7 @@ import (
 // SchemaVersion bumps when the on-disk format of GroupCache or
 // batch-<digest>.json changes in a way that makes earlier files unsafe
 // to load. A mismatch forces both caches to be treated as missing.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // WasmifyVersionForTest, when non-empty, is the wasmify version string
 // hashed into every cache key. Production callers leave it empty and

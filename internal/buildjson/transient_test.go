@@ -107,3 +107,91 @@ func TestMarkTransientStepsIgnoresPreskipped(t *testing.T) {
 		t.Fatalf("deleted output consumed only by a pre-skipped step was not marked")
 	}
 }
+
+// A capture taken from a build system's action graph lists every action of
+// the dependency graph, but building library `a` writes only a's own
+// outputs: the objects and archive of its dependency `b` were never
+// written. b's sources are present, so its steps replay and must survive.
+func TestMarkTransientStepsKeepsUnbuiltDependencySteps(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.cc", "b.cc", "a.o", "liba.a"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	steps := []BuildStep{
+		{ID: 1, Type: StepCompile, Executable: "clang", WorkDir: dir,
+			InputFiles: []string{"b.cc"}, OutputFile: "b.o"},
+		{ID: 2, Type: StepArchive, Executable: "ar", WorkDir: dir,
+			InputFiles: []string{"b.o"}, OutputFile: "libb.a"},
+		{ID: 3, Type: StepCompile, Executable: "clang", WorkDir: dir,
+			InputFiles: []string{"a.cc"}, OutputFile: "a.o"},
+		// a's archive holds only a's own objects, so no surviving step
+		// consumes libb.a or b.o.
+		{ID: 4, Type: StepArchive, Executable: "ar", WorkDir: dir,
+			InputFiles: []string{"a.o"}, OutputFile: "liba.a"},
+	}
+
+	var log bytes.Buffer
+	MarkTransientSteps(steps, &log)
+
+	for _, s := range steps {
+		if s.WasmSkip {
+			t.Errorf("step %d (%s -> %s) was marked: %s", s.ID, s.Type, s.OutputFile, s.WasmSkipReason)
+		}
+	}
+	if log.Len() != 0 {
+		t.Errorf("progress output for a capture with nothing to mark:\n%s", log.String())
+	}
+}
+
+// The steps of an action graph need not be listed in dependency order: an
+// archive listed before the compile that produces its member still replays.
+func TestMarkTransientStepsKeepsUnbuiltStepsListedOutOfOrder(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "b.cc"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	steps := []BuildStep{
+		{ID: 1, Type: StepArchive, Executable: "ar", WorkDir: dir,
+			InputFiles: []string{"b.o"}, OutputFile: "libb.a"},
+		{ID: 2, Type: StepCompile, Executable: "clang", WorkDir: dir,
+			InputFiles: []string{"b.cc"}, OutputFile: "b.o"},
+	}
+
+	MarkTransientSteps(steps, nil)
+
+	if steps[0].WasmSkip || steps[1].WasmSkip {
+		t.Fatalf("replayable steps were marked: archive=%v compile=%v",
+			steps[0].WasmSkip, steps[1].WasmSkip)
+	}
+}
+
+// A probe next to never-built dependency steps is still dropped: its source
+// is gone, while the dependency's source is present.
+func TestMarkTransientStepsMarksProbeAmongUnbuiltSteps(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "b.cc"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	steps := []BuildStep{
+		{ID: 1, Type: StepCompile, Executable: "clang", WorkDir: dir,
+			InputFiles: []string{"b.cc"}, OutputFile: "b.o"},
+		{ID: 2, Type: StepCompile, Executable: "clang", WorkDir: dir,
+			InputFiles: []string{"tmp123.c"}, OutputFile: "tmp123.o"},
+		{ID: 3, Type: StepLink, Executable: "clang", WorkDir: dir,
+			InputFiles: []string{"tmp123.o"}, OutputFile: "tmp123"},
+	}
+
+	MarkTransientSteps(steps, nil)
+
+	if steps[0].WasmSkip {
+		t.Errorf("never-built step with its source present was marked")
+	}
+	if !steps[1].WasmSkip || !steps[2].WasmSkip {
+		t.Errorf("probe steps were not marked: compile=%v link=%v", steps[1].WasmSkip, steps[2].WasmSkip)
+	}
+}

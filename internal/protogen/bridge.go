@@ -460,6 +460,7 @@ func GenerateBridgeWithConfig(spec *apispec.APISpec, packageName string, project
 	classNoNew = buildClassNoNewMap(spec)
 	// Build value-class field lookup for TypeValue serialization
 	valueClasses = buildValueClassMap(spec)
+	omitUnbridgeableDefaultedParams(spec)
 	// Reset the value-type parser registry for this run. Populated during
 	// demotion in writeCallBody / writeConstructorBody / writeStaticFactoryBody.
 	valueTypeParsers = nil
@@ -946,6 +947,17 @@ public:
     }
 };
 
+// The object a null handle stands for where a default-constructible class
+// is taken by value or by const reference: a default-constructed one.
+// A template needs C++ linkage, and this helper block is extern "C".
+extern "C++" {
+template <typename T>
+static const T& wasmify_default_object() {
+    static const T* const object = new T();
+    return *object;
+}
+}
+
 // Read handle ptr from a submessage (field 1 = uint64)
 static uint64_t read_handle_ptr(ProtoReader& reader) {
     ProtoReader sub = reader.read_submessage();
@@ -1284,6 +1296,41 @@ func lookupValueClass(name string) *apispec.Class {
 // Requires: defined in project source AND all params/return are usable types.
 // Both input and output params must be instantiable (we declare them as locals
 // in the bridge dispatch body, which requires a default constructor).
+// omitUnbridgeableDefaultedParams drops, from every function, constructor
+// and non-virtual method of the spec, the trailing parameters that have a
+// default argument and a type the bridge cannot pass (for instance
+// `std::optional<TypeModifiers> type_modifiers = std::nullopt`). The bridge
+// then calls the function without them, which C++ completes with the
+// default arguments, instead of leaving the whole function out of the API
+// for the sake of an argument its author made optional.
+//
+// A virtual method keeps every parameter: a callback trampoline has to
+// declare the override with the full signature.
+//
+// The class tables that isUsableType reads must be set before the call. It
+// is idempotent, so the proto and the bridge generators can both apply it
+// to one spec.
+func omitUnbridgeableDefaultedParams(spec *apispec.APISpec) {
+	trim := func(fn *apispec.Function) {
+		if fn.IsVirtual {
+			return
+		}
+		n := len(fn.Params)
+		for n > 0 && fn.Params[n-1].HasDefault && !isUsableType(fn.Params[n-1].Type) {
+			n--
+		}
+		fn.Params = fn.Params[:n]
+	}
+	for i := range spec.Functions {
+		trim(&spec.Functions[i])
+	}
+	for i := range spec.Classes {
+		for j := range spec.Classes[i].Methods {
+			trim(&spec.Classes[i].Methods[j])
+		}
+	}
+}
+
 func isBridgeableFunction(fn apispec.Function) bool {
 	if !isProjectSource(fn.SourceFile) {
 		return false
@@ -3783,16 +3830,40 @@ func handleArgExpr(p apispec.Param, varName, castType, constQual string) string 
 		return fmt.Sprintf("std::unique_ptr<%s>(reinterpret_cast<%s*>(%s))", inner, inner, varName)
 	}
 
+	// A null handle has no object to dereference. Where the callee only
+	// reads the argument (by value or by const reference) and the class
+	// can be default-constructed, null stands for a default-constructed
+	// object, which is also the only argument a caller has for a class
+	// that exports no constructor (an options struct, typically).
+	nullIsDefault := isDefaultConstructibleClass(castType)
+
 	switch {
 	case isRvalRef:
 		return fmt.Sprintf("std::move(*reinterpret_cast<%s%s*>(%s))", constQual, castType, varName)
 	case p.Type.IsRef:
+		if nullIsDefault && constQual != "" {
+			return fmt.Sprintf("(%s != 0 ? *reinterpret_cast<const %s*>(%s) : wasmify_default_object<%s>())", varName, castType, varName, castType)
+		}
 		return fmt.Sprintf("*reinterpret_cast<%s%s*>(%s)", constQual, castType, varName)
 	case p.Type.IsPointer:
 		return fmt.Sprintf("reinterpret_cast<%s%s*>(%s)", constQual, castType, varName)
 	default:
+		if nullIsDefault {
+			return fmt.Sprintf("(%s != 0 ? std::move(*reinterpret_cast<%s%s*>(%s)) : %s())", varName, constQual, castType, varName, castType)
+		}
 		return fmt.Sprintf("std::move(*reinterpret_cast<%s%s*>(%s))", constQual, castType, varName)
 	}
+}
+
+// isDefaultConstructibleClass reports whether castType names a class of the
+// spec that `T()` can construct: concrete, with an accessible default
+// constructor and no reference member.
+func isDefaultConstructibleClass(castType string) bool {
+	qual := resolveTypeName(castType)
+	if _, known := classByQualName[qual]; !known {
+		return false
+	}
+	return !classNoDefaultCtor[qual] && !classAbstract[qual]
 }
 
 // isSharedPointerType reports whether the qualified type is a shared_ptr.
@@ -3875,8 +3946,23 @@ func writeServiceMethodIDs(b *strings.Builder, freeFunctions []apispec.Function,
 
 	serviceID := 0
 
+	// A service constant is named after the package (the free functions)
+	// or after a class. The two can coincide, as in a package `calculator`
+	// with a class `Calculator`, and so can two classes whose names differ
+	// only in case or underscores; a later service of an already used name
+	// gets a numeric tail, like a method constant does below.
+	usedServiceNames := make(map[string]bool)
+	uniqueServiceName := func(name string) string {
+		candidate := name
+		for n := 2; usedServiceNames[candidate]; n++ {
+			candidate = fmt.Sprintf("%s_%d", name, n)
+		}
+		usedServiceNames[candidate] = true
+		return candidate
+	}
+
 	if len(freeFunctions) > 0 {
-		svcName := strings.ToUpper(toSnakeCase(packageName))
+		svcName := uniqueServiceName(strings.ToUpper(toSnakeCase(packageName)))
 		fmt.Fprintf(b, "static const int32_t SERVICE_%s = %d;\n", svcName, serviceID)
 		for i, fn := range freeFunctions {
 			methodName := toMethodConstName(fn.Name)
@@ -3888,7 +3974,7 @@ func writeServiceMethodIDs(b *strings.Builder, freeFunctions []apispec.Function,
 
 	for _, qualName := range classNames {
 		c := handleClasses[qualName]
-		svcName := strings.ToUpper(toSnakeCase(protoMessageName(qualName)))
+		svcName := uniqueServiceName(strings.ToUpper(toSnakeCase(protoMessageName(qualName))))
 		fmt.Fprintf(b, "static const int32_t SERVICE_%s = %d;\n", svcName, serviceID)
 		methodID := 0
 		methods := filterBridgeMethods(disambiguateMethodNames(c.Methods))
@@ -4074,11 +4160,7 @@ func isCallbackCandidateForBridge(c *apispec.Class) bool {
 		// default ctor are intentionally NOT auto-callback-eligible
 		// here: the explicit opt-in path (CallbackClasses below)
 		// generates forwarding ctors and is the supported way to
-		// callback-enable such classes. Auto-enabling them would
-		// also bring in any inherited `final` virtuals from
-		// partially-implemented bases, which the apispec parser
-		// does not currently flag as final and which would silently
-		// produce illegal `override` declarations on the trampoline.
+		// callback-enable such classes.
 		if classNoDefaultCtor != nil && classNoDefaultCtor[c.QualName] {
 			return isCallbackOptIn(c.QualName) && hasOverridableForOptIn(c)
 		}
@@ -4211,13 +4293,23 @@ func collectInheritedVirtuals(c *apispec.Class, pureOnly bool) []apispec.Functio
 		path[cls.QualName] = true
 		methods := disambiguateMethodNames(cls.Methods)
 		for _, m := range methods {
+			key := m.Name + "|" + overloadSortKey(m)
+			// The class nearest to c decides each slot, so these two
+			// kinds of declaration close a slot for every base above
+			// them without offering it for override:
+			//   - a `final` method, which no subclass may override;
+			//   - a non-public override, which already implements the
+			//     pure virtual of a base (the parser records non-public
+			//     methods only when they take part in virtual dispatch).
+			nonPublic := m.Access != "" && m.Access != "public"
+			if m.IsFinal || (nonPublic && !m.IsPureVirtual) {
+				seen[key] = true
+				continue
+			}
 			if !m.IsVirtual {
 				continue
 			}
 			if pureOnly && !m.IsPureVirtual {
-				continue
-			}
-			if m.Access != "" && m.Access != "public" {
 				continue
 			}
 			if isSkippedMethod(m.Name) {
@@ -4226,7 +4318,6 @@ func collectInheritedVirtuals(c *apispec.Class, pureOnly bool) []apispec.Functio
 			if m.IsRvalueRef {
 				continue
 			}
-			key := m.Name + "|" + overloadSortKey(m)
 			if seen[key] {
 				continue
 			}
@@ -4702,7 +4793,25 @@ func writeTrampolineUnwound(b *strings.Builder, ret apispec.TypeRef) {
 	case ret.IsRef:
 		b.WriteString("            __builtin_trap();\n")
 	default:
-		b.WriteString("            return {};\n")
+		// A status-or-value wrapper reports the unwinding as its error,
+		// like an error-only result does.
+		if _, ok := statusOrInnerType(ret); ok {
+			if wrapper, ok := bridgeConfig.ErrorReconstruct[matchErrorTypeBase(ret)]; ok {
+				errExpr := strings.ReplaceAll(wrapper.ErrorExpr, "{err_msg}", `std::string("callback unwound")`)
+				fmt.Fprintf(b, "            return %s;\n", errExpr)
+				break
+			}
+		}
+		// Value-initialize through a name for the type: `return {};` is
+		// copy-list-initialization, which an explicit default
+		// constructor rejects, and a pointer type cannot be spelled
+		// before `()` directly.
+		if decl := trampolineReturnDecl(ret); decl != "" {
+			fmt.Fprintf(b, "            using _Unwound = %s;\n", decl)
+			b.WriteString("            return _Unwound();\n")
+		} else {
+			b.WriteString("            return {};\n")
+		}
 	}
 	b.WriteString("        }\n")
 }
@@ -5598,14 +5707,21 @@ func writeTrampolineResultRead(b *strings.Builder, t apispec.TypeRef, indent str
 		fmt.Fprintf(b, "%s    }\n", indent)
 		fmt.Fprintf(b, "%s    wasm_free(reinterpret_cast<void*>(_resp_ptr));\n", indent)
 		fmt.Fprintf(b, "%s}\n", indent)
-		if t.IsRef {
+		switch {
+		case t.IsRef:
 			// Reference return: dereference the handle pointer.
 			// Strip trailing `&` from declType so the cast becomes a
 			// pointer cast.
 			ptrType := strings.TrimSuffix(strings.TrimSpace(declType), "&") + "*"
 			fmt.Fprintf(b, "%sreturn *reinterpret_cast<%s>(_ptr);\n", indent, ptrType)
-		} else {
+		case t.IsPointer:
 			fmt.Fprintf(b, "%sreturn reinterpret_cast<%s>(_ptr);\n", indent, declType)
+		default:
+			// By-value return: the handle names an object the Go side
+			// keeps, and the caller gets a copy of it. A callback that
+			// returned no object has no value to copy.
+			fmt.Fprintf(b, "%sif (_ptr == 0) __builtin_trap();\n", indent)
+			fmt.Fprintf(b, "%sreturn *reinterpret_cast<const %s*>(_ptr);\n", indent, declType)
 		}
 	}
 }
