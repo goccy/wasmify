@@ -271,6 +271,7 @@ func GenerateProtoWithConfig(spec *apispec.APISpec, packageName string, cfg Brid
 	// default-construct-then-assign). Build the map here so the proto
 	// path sees the same filter decisions as the bridge path.
 	valueClasses = buildValueClassMap(spec)
+	omitUnbridgeableDefaultedParams(spec)
 	var b strings.Builder
 
 	// Initialize wrapper message registry

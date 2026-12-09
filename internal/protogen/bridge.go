@@ -460,6 +460,7 @@ func GenerateBridgeWithConfig(spec *apispec.APISpec, packageName string, project
 	classNoNew = buildClassNoNewMap(spec)
 	// Build value-class field lookup for TypeValue serialization
 	valueClasses = buildValueClassMap(spec)
+	omitUnbridgeableDefaultedParams(spec)
 	// Reset the value-type parser registry for this run. Populated during
 	// demotion in writeCallBody / writeConstructorBody / writeStaticFactoryBody.
 	valueTypeParsers = nil
@@ -1284,6 +1285,41 @@ func lookupValueClass(name string) *apispec.Class {
 // Requires: defined in project source AND all params/return are usable types.
 // Both input and output params must be instantiable (we declare them as locals
 // in the bridge dispatch body, which requires a default constructor).
+// omitUnbridgeableDefaultedParams drops, from every function, constructor
+// and non-virtual method of the spec, the trailing parameters that have a
+// default argument and a type the bridge cannot pass (for instance
+// `std::optional<TypeModifiers> type_modifiers = std::nullopt`). The bridge
+// then calls the function without them, which C++ completes with the
+// default arguments, instead of leaving the whole function out of the API
+// for the sake of an argument its author made optional.
+//
+// A virtual method keeps every parameter: a callback trampoline has to
+// declare the override with the full signature.
+//
+// The class tables that isUsableType reads must be set before the call. It
+// is idempotent, so the proto and the bridge generators can both apply it
+// to one spec.
+func omitUnbridgeableDefaultedParams(spec *apispec.APISpec) {
+	trim := func(fn *apispec.Function) {
+		if fn.IsVirtual {
+			return
+		}
+		n := len(fn.Params)
+		for n > 0 && fn.Params[n-1].HasDefault && !isUsableType(fn.Params[n-1].Type) {
+			n--
+		}
+		fn.Params = fn.Params[:n]
+	}
+	for i := range spec.Functions {
+		trim(&spec.Functions[i])
+	}
+	for i := range spec.Classes {
+		for j := range spec.Classes[i].Methods {
+			trim(&spec.Classes[i].Methods[j])
+		}
+	}
+}
+
 func isBridgeableFunction(fn apispec.Function) bool {
 	if !isProjectSource(fn.SourceFile) {
 		return false
