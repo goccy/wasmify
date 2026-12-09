@@ -683,6 +683,17 @@ func collectReferencedHandleTypes(spec *apispec.APISpec, functions []apispec.Fun
 		if t.Inner != nil && (t.Inner.Kind == apispec.TypeHandle || t.Inner.Kind == apispec.TypeValue) {
 			add(t.Inner.Name)
 		}
+		// A status-or-value wrapper's field is typed by its payload, not
+		// by the wrapper's own name. typeRefToProto decides that payload
+		// type when it writes the field, so the name it returns is the
+		// one that must be declared.
+		if t.Kind == apispec.TypeValue {
+			if _, ok := statusOrInnerType(t); ok {
+				if payload := typeRefToProto(t); !isKnownProtoType(payload) {
+					refs[payload] = true
+				}
+			}
+		}
 	}
 
 	for _, fn := range functions {
