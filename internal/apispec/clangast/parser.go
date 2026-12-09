@@ -2636,6 +2636,19 @@ func constructorKind(node *Node) string {
 		}
 		return "default"
 	}
+	// A constructor whose every parameter has a default argument can be
+	// called with none, which makes it the class's default constructor:
+	// `explicit ValueContent(int64_t value = 0, int32_t extended_value = 0)`.
+	allDefaulted := true
+	for _, param := range params {
+		if param.Init == "" {
+			allDefaulted = false
+			break
+		}
+	}
+	if allDefaulted {
+		return "default"
+	}
 	if len(params) == 1 && params[0].Type != nil {
 		qt := params[0].Type.QualType
 		// Copy ctor: const Foo & or Foo const &
