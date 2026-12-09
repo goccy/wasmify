@@ -70,6 +70,9 @@ type Function struct {
 type Param struct {
 	Name string  `json:"name"`
 	Type TypeRef `json:"type"`
+	// HasDefault indicates the declaration gives the parameter a default
+	// argument, so a call may leave it (and every parameter after it) out.
+	HasDefault bool `json:"has_default,omitempty"`
 }
 
 // Class represents a C++ class or struct.

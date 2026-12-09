@@ -41,6 +41,10 @@ type Node struct {
 	FixedUnderlying     *Type           `json:"fixedUnderlyingType,omitempty"`
 	// ExplicitlyDeleted is true for `= delete` methods/constructors.
 	ExplicitlyDeleted bool `json:"explicitlyDeleted,omitempty"`
+	// Init is the initialization style of a variable declaration ("c",
+	// "call" or "list"). On a ParmVarDecl it is present exactly when the
+	// parameter has a default argument.
+	Init string `json:"init,omitempty"`
 	// ParentDeclContextID identifies the enclosing declaration context (e.g., outer class)
 	// for out-of-line nested class definitions like `class Outer::Nested final {...}`.
 	// When present, the parent's qualified name should be used as the namespace.
@@ -2249,7 +2253,8 @@ func (p *Parser) parseFunction(node *Node, namespace string) *apispec.Function {
 		child := &node.Inner[i]
 		if child.Kind == "ParmVarDecl" {
 			param := apispec.Param{
-				Name: child.Name,
+				Name:       child.Name,
+				HasDefault: child.Init != "",
 			}
 			if child.Type != nil {
 				param.Type = p.classifyTypeFromNode(child.Type)
@@ -2850,7 +2855,8 @@ func (p *Parser) parseFunctionAsMethod(node *Node, className string) *apispec.Fu
 		child := &node.Inner[i]
 		if child.Kind == "ParmVarDecl" {
 			param := apispec.Param{
-				Name: child.Name,
+				Name:       child.Name,
+				HasDefault: child.Init != "",
 			}
 			if child.Type != nil {
 				param.Type = p.classifyTypeFromNode(child.Type)
