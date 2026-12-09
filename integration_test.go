@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/goccy/wasmify/internal/apispec"
+	"github.com/goccy/wasmify/internal/wasmbuild"
 )
 
 // TestIntegration_ParseHeadersAndGenProto runs the full pipeline:
@@ -326,6 +327,20 @@ func TestIntegration_ParseHeadersAndGenProto(t *testing.T) {
 		if _, err := os.ReadFile(bridgeHPath); err != nil {
 			t.Errorf("missing api_bridge.h: %v", err)
 		}
+
+		// The text checks above cannot tell whether the bridge is valid
+		// C++; its helper block alone has rules of its own (it is
+		// extern "C", where a template may not be declared). Have a
+		// compiler read it.
+		cxx := cxxSyntaxChecker(t)
+		if cxx == nil {
+			t.Log("no C++ compiler that finds <string>; the generated bridge is not syntax-checked")
+			return
+		}
+		args := append(cxx[1:], "-std=c++17", "-fsyntax-only", "-w", "-I", projectPath, bridgeCCPath)
+		if out, err := exec.Command(cxx[0], args...).CombinedOutput(); err != nil {
+			t.Errorf("the generated api_bridge.cc does not compile: %v\n%s", err, out)
+		}
 	})
 
 	// Step 5: verify cache state
@@ -380,6 +395,36 @@ func runWasmifyIn(t *testing.T, bin string, env []string, dir string, args ...st
 		t.Fatalf("wasmify %s failed: %v\nstdout:\n%s\nstderr:\n%s", strings.Join(args, " "), err, out, stderr.String())
 	}
 	return string(out)
+}
+
+// cxxSyntaxChecker returns the command line of a C++ compiler that can
+// compile a file including <string>, or nil when the machine has none:
+// wasi-sdk's clang++ for the wasm target when wasmify has it installed,
+// otherwise the host's c++.
+func cxxSyntaxChecker(t *testing.T) []string {
+	t.Helper()
+	var candidates [][]string
+	if sdk, err := wasmbuild.DetectWasiSDK(""); err == nil {
+		candidates = append(candidates, []string{
+			filepath.Join(sdk, "bin", "clang++"),
+			"--target=wasm32-wasip1",
+			"--sysroot=" + filepath.Join(sdk, "share", "wasi-sysroot"),
+		})
+	}
+	if cxx, err := exec.LookPath("c++"); err == nil {
+		candidates = append(candidates, []string{cxx})
+	}
+	probe := filepath.Join(t.TempDir(), "probe.cc")
+	if err := os.WriteFile(probe, []byte("#include <string>\nint main() { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range candidates {
+		args := append(c[1:], "-std=c++17", "-fsyntax-only", probe)
+		if exec.Command(c[0], args...).Run() == nil {
+			return c
+		}
+	}
+	return nil
 }
 
 func projectRoot(t *testing.T) string {
