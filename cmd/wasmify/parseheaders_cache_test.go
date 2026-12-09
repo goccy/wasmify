@@ -640,6 +640,31 @@ func TestParseHeaders_StaleGroupConflict_FallbackPathRecomputes(t *testing.T) {
 	}
 }
 
+func TestParseHeaders_StaleGroupConflict_RecomputedGroupsSaved(t *testing.T) {
+	f := newFixture(t, []string{"a.h", "b.h"}, nil, [][]int{{0}, {1}})
+	stub := &clangStub{}
+	f.installStub(stub)
+
+	if _, err := f.runParseHeaders(); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	if err := os.WriteFile(f.headers["a.h"], []byte("// a touched\nvoid a2(void);\n"), 0o644); err != nil {
+		t.Fatalf("touch a.h: %v", err)
+	}
+	stub.failOn = map[int]error{int(stub.calls.Load()): fmt.Errorf("simulated umbrella conflict")}
+	if stderr, err := f.runParseHeaders(); err != nil {
+		t.Fatalf("fallback run: %v\n%s", err, stderr)
+	}
+
+	stderr, err := f.runParseHeaders()
+	if err != nil {
+		t.Fatalf("run after fallback: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stderr, "group cache hit") {
+		t.Errorf("run after fallback missed the group cache\nstderr:\n%s", stderr)
+	}
+}
+
 func TestParseHeaders_PruneStaleBatches_AfterRun(t *testing.T) {
 	f := newFixture(t,
 		[]string{"a.h", "b.h"},

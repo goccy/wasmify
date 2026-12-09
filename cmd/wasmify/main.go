@@ -1850,6 +1850,15 @@ func cmdParseHeaders(args []string) error {
 	}
 
 	explicitHeaders := len(headerFiles) > 0
+	for _, h := range headerFiles {
+		fi, err := os.Stat(h)
+		if err != nil {
+			return fmt.Errorf("--header %s: %w", h, err)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("--header %s: is a directory", h)
+		}
+	}
 	var headerGroups [][]string
 	if len(headerFiles) > 1 {
 		// Explicit headers form one group, as if one compile step had
@@ -1945,9 +1954,17 @@ func cmdParseHeaders(args []string) error {
 		//    whose headers' bytes + flags are unchanged.
 		version := wasmifyVersion()
 
+		// An --header run is a side trip from the auto-discovery runs, so
+		// it keeps its own cache: sharing one would make each kind of run
+		// overwrite the other's groups.json and prune the other's batches.
+		cacheRoot := dataDir
+		if explicitHeaders {
+			cacheRoot = filepath.Join(dataDir, "cache", "explicit-headers")
+		}
+
 		// --force / --no-cache nukes everything before we begin.
 		if forceRebuild {
-			if err := parsecache.ResetCache(dataDir); err != nil {
+			if err := parsecache.ResetCache(cacheRoot); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: reset cache: %v\n", err)
 			}
 		}
@@ -1957,7 +1974,7 @@ func cmdParseHeaders(args []string) error {
 		var batches [][]string
 		groupCacheHit := false
 		if !forceRebuild {
-			if existing, err := parsecache.LoadGroupCache(dataDir); err != nil {
+			if existing, err := parsecache.LoadGroupCache(cacheRoot); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: load groups.json: %v\n", err)
 			} else if existing != nil && existing.KeyDigest == groupKeyDigest {
 				batches = existing.Batches
@@ -1972,14 +1989,21 @@ func cmdParseHeaders(args []string) error {
 		// The umbrella merge drops a header that does not compile on its
 		// own. For discovered headers that is a skip; a header the user
 		// named must not vanish from api-spec.json without a word.
-		if explicitHeaders {
+		checkNamedHeadersBatched := func(batches [][]string) error {
+			if !explicitHeaders {
+				return nil
+			}
 			if missing := headersMissingFromBatches(headerFiles, batches); len(missing) > 0 {
 				return fmt.Errorf("--header: does not compile with the build's flags: %s", strings.Join(missing, ", "))
 			}
+			return nil
+		}
+		if err := checkNamedHeadersBatched(batches); err != nil {
+			return err
 		}
 		fmt.Fprintf(os.Stderr, "[parse-headers] Merged into %d umbrella batches\n", len(batches))
 
-		spec, hits, misses, batchDigests, err := runBatchesWithCache(clangPath, batches, compileFlags, version, dataDir, forceRebuild, groupCacheHit)
+		spec, hits, misses, batchDigests, err := runBatchesWithCache(clangPath, batches, compileFlags, version, cacheRoot, forceRebuild, groupCacheHit)
 		if err != nil {
 			// If the failure happened on a group-cache hit, the cached
 			// group structure may be stale (a content edit introduced an
@@ -1987,9 +2011,14 @@ func cmdParseHeaders(args []string) error {
 			// written). Drop groups.json, recompute, retry once.
 			if groupCacheHit {
 				fmt.Fprintf(os.Stderr, "[parse-headers] cached groups appear stale; recomputing and retrying once\n")
-				_ = os.Remove(filepath.Join(parsecache.CacheDir(dataDir), "groups.json"))
+				_ = os.Remove(filepath.Join(parsecache.CacheDir(cacheRoot), "groups.json"))
 				batches = mergeCompatibleGroupsFn(clangPath, headerGroups, compileFlags)
-				spec, hits, misses, batchDigests, err = runBatchesWithCache(clangPath, batches, compileFlags, version, dataDir, forceRebuild, false)
+				if err := checkNamedHeadersBatched(batches); err != nil {
+					return err
+				}
+				// The recomputed groups replace the dropped groups.json.
+				groupCacheHit = false
+				spec, hits, misses, batchDigests, err = runBatchesWithCache(clangPath, batches, compileFlags, version, cacheRoot, forceRebuild, false)
 			}
 			if err != nil {
 				return err
@@ -2002,13 +2031,6 @@ func cmdParseHeaders(args []string) error {
 		// PostProcess panics or apispec.Save fails the next run will
 		// still see the previous (good) cache.
 		defer func() {
-			// groups.json and the prune keep-set describe one header set.
-			// An --header run is a side trip: writing its set would make
-			// the next discovery run recompute its groups and re-parse
-			// every batch.
-			if explicitHeaders {
-				return
-			}
 			if !groupCacheHit {
 				gc := &parsecache.GroupCache{
 					WasmifyVersion:   version,
@@ -2018,7 +2040,7 @@ func cmdParseHeaders(args []string) error {
 					CompileFlagsHash: compileFlagsHash,
 					Batches:          batches,
 				}
-				if err := parsecache.SaveGroupCache(dataDir, gc); err != nil {
+				if err := parsecache.SaveGroupCache(cacheRoot, gc); err != nil {
 					fmt.Fprintf(os.Stderr, "[parse-headers] warn: save groups.json: %v\n", err)
 				}
 			}
@@ -2028,7 +2050,7 @@ func cmdParseHeaders(args []string) error {
 					keep[d] = true
 				}
 			}
-			if err := parsecache.PruneStaleBatches(dataDir, keep); err != nil {
+			if err := parsecache.PruneStaleBatches(cacheRoot, keep); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: prune cache: %v\n", err)
 			}
 		}()
@@ -2084,14 +2106,14 @@ func cmdParseHeaders(args []string) error {
 
 // runBatchesWithCache iterates over umbrella batches, returning a merged
 // APISpec. For each batch it computes a digest over (headers + content +
-// flags + version); a hit on `<dataDir>/cache/parse-headers/batch-<digest>.json`
+// flags + version); a hit on `<cacheRoot>/cache/parse-headers/batch-<digest>.json`
 // short-circuits the clang invocation. On a miss it calls runBatchClang
 // and persists the result. The returned `digests` slice has one entry per
 // input batch (same index as `batches`); callers pass it to PruneStaleBatches
 // so unused cache files are reclaimed. `groupCacheHit` is informational —
 // it lets the caller decide whether a clang failure should trigger the
 // "cached groups stale" recovery path.
-func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []string, version, dataDir string, forceRebuild, groupCacheHit bool) (*apispec.APISpec, int, int, []string, error) {
+func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []string, version, cacheRoot string, forceRebuild, groupCacheHit bool) (*apispec.APISpec, int, int, []string, error) {
 	merged := &apispec.APISpec{}
 	dedup := newDeduplicator()
 	digests := make([]string, len(batches))
@@ -2113,7 +2135,7 @@ func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []st
 		digests[i] = digest
 
 		if !forceRebuild && digest != "" {
-			if cached, err := parsecache.LoadBatchAPISpec(dataDir, digest); err != nil {
+			if cached, err := parsecache.LoadBatchAPISpec(cacheRoot, digest); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: load batch cache %s: %v\n", digest, err)
 			} else if cached != nil {
 				dedup.mergeAPISpec(merged, cached)
@@ -2132,7 +2154,7 @@ func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []st
 			return nil, hits, misses, digests, fmt.Errorf("failed to parse headers (batch %d): %w", i+1, err)
 		}
 		if digest != "" {
-			if err := parsecache.SaveBatchAPISpec(dataDir, digest, spec); err != nil {
+			if err := parsecache.SaveBatchAPISpec(cacheRoot, digest, spec); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: save batch cache %s: %v\n", digest, err)
 			}
 		}
