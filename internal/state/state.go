@@ -347,7 +347,11 @@ type BridgeConfig struct {
 	// .d files. Their declarations stay in api-spec.json even when the
 	// header lives outside project.root_dir — typically the header of a
 	// CustomBridgeSources helper that only the bridge compiles, so no
-	// captured compile step ever included it. Example: ["helper.h"].
+	// captured compile step ever included it. The bridge includes each by
+	// this path with a quoted include, which searches the wasmify.json
+	// directory before the upstream include roots, so a file there with the
+	// same path as an upstream header hides the upstream one from the
+	// bridge. Example: ["helper.h"].
 	CustomBridgeHeaders []string `json:"CustomBridgeHeaders,omitempty"`
 
 	// IncludeExternalHeaders lists header files outside the project
