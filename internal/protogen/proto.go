@@ -1504,7 +1504,7 @@ func writeRequestResponseWithName(b *strings.Builder, fn *apispec.Function, rpcN
 		fieldNum := 1
 		if fn.ReturnType.Kind != apispec.TypeVoid {
 			protoType := typeRefToProto(fn.ReturnType)
-			fmt.Fprintf(b, "  %s result = %d;\n", protoType, fieldNum)
+			fmt.Fprintf(b, "  %s result = %d%s;\n", protoType, fieldNum, ownedResultSuffix(fn.ReturnType))
 			fieldNum++
 		}
 		usedFields := map[string]bool{"error": true, "result": true}
@@ -1519,12 +1519,29 @@ func writeRequestResponseWithName(b *strings.Builder, fn *apispec.Function, rpcN
 				fieldName = "out_" + fieldName
 			}
 			usedFields[fieldName] = true
-			fmt.Fprintf(b, "  %s %s = %d;\n", protoType, fieldName, fieldNum)
+			fmt.Fprintf(b, "  %s %s = %d%s;\n", protoType, fieldName, fieldNum, ownedResultSuffix(outputParamResult(p.Type)))
 			fieldNum++
 		}
 		b.WriteString("  string error = 15;\n")
 		b.WriteString("}\n\n")
 	}
+}
+
+// outputParamResult is the type the bridge writes an output parameter as:
+// the callee filled the dispatch function's local, so it is written like a
+// by-value return (see writeFieldExpr).
+func outputParamResult(ref apispec.TypeRef) apispec.TypeRef {
+	ref.IsPointer, ref.IsRef = false, false
+	return ref
+}
+
+// ownedResultSuffix is the field option of a response field of type ref
+// whose handles the bridge hands over to the caller.
+func ownedResultSuffix(ref apispec.TypeRef) string {
+	if resultHandsOverHandles(ref) {
+		return " [(wasmify.wasm_owned_result) = true]"
+	}
+	return ""
 }
 
 // rpcEntry holds the resolved RPC name and optional original C++ name for a method.
@@ -1978,7 +1995,7 @@ func writeHandleService(b *strings.Builder, c *apispec.Class, allHandles map[str
 			fieldNum := 1
 			if m.ReturnType.Kind != apispec.TypeVoid {
 				protoType := typeRefToProto(m.ReturnType)
-				fmt.Fprintf(b, "  %s result = %d;\n", protoType, fieldNum)
+				fmt.Fprintf(b, "  %s result = %d%s;\n", protoType, fieldNum, ownedResultSuffix(m.ReturnType))
 				fieldNum++
 			}
 			usedFields := map[string]bool{"error": true, "result": true}
@@ -1992,7 +2009,7 @@ func writeHandleService(b *strings.Builder, c *apispec.Class, allHandles map[str
 					fieldName = "out_" + fieldName
 				}
 				usedFields[fieldName] = true
-				fmt.Fprintf(b, "  %s %s = %d;\n", protoType, fieldName, fieldNum)
+				fmt.Fprintf(b, "  %s %s = %d%s;\n", protoType, fieldName, fieldNum, ownedResultSuffix(outputParamResult(p.Type)))
 				fieldNum++
 			}
 			b.WriteString("  string error = 15;\n")

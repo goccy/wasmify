@@ -134,7 +134,7 @@ func TestGenerateProto_StatusOrVectorOfHandles_Repeated(t *testing.T) {
 	output := GenerateProtoWithConfig(spec, "mylib", statusOrBridgeConfig)
 
 	resp := extractMessage(t, output, "WidgetMakeManyResponse")
-	if !strings.Contains(resp, "repeated Widget result = 1;") {
+	if !strings.Contains(resp, "repeated Widget result = 1") {
 		t.Errorf("StatusOr<vector<Widget>> should be repeated Widget; got:\n%s", resp)
 	}
 }
