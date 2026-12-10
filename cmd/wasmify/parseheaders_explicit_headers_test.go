@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,11 +21,13 @@ import (
 type batchRecorder struct {
 	batches [][]string
 	allowed [][]string
+	records []map[string]string
 }
 
 func (r *batchRecorder) handler(_ string, _ string, batch []string, _ []string) (*apispec.APISpec, error) {
 	r.batches = append(r.batches, append([]string(nil), batch...))
 	r.allowed = append(r.allowed, append([]string(nil), runBatchAllowedExternalClasses...))
+	r.records = append(r.records, maps.Clone(runBatchRecords))
 	spec := &apispec.APISpec{}
 	for _, h := range batch {
 		name := "from_" + sanitize(filepath.Base(h))
@@ -137,8 +140,8 @@ func TestParseHeaders_ExplicitHeaderDroppedByMerge_Errors(t *testing.T) {
 	if err == nil {
 		t.Fatalf("parse-headers succeeded without b.h; want an error naming it\nstderr:\n%s", stderr)
 	}
-	if !strings.Contains(err.Error(), "b.h") {
-		t.Errorf("error %q does not name b.h", err)
+	if !strings.Contains(err.Error(), "flags: b.h") {
+		t.Errorf("error %q does not name b.h as typed", err)
 	}
 }
 
@@ -273,29 +276,62 @@ func TestParseHeaders_ExplicitHeaderIsDirectory_Errors(t *testing.T) {
 }
 
 // TestParseHeaders_ExplicitHeaders_RealClang runs the real merge and parser
-// over two --headers, which the stubbed tests above cannot cover.
+// over two --headers, which the stubbed tests above cannot cover: both
+// headers' declarations are kept and record the paths as typed, as one
+// --header does, rather than the absolute paths the umbrella needs.
 func TestParseHeaders_ExplicitHeaders_RealClang(t *testing.T) {
 	if _, err := exec.LookPath("clang"); err != nil {
 		t.Skip("clang not found")
 	}
-	f := newFixture(t, []string{"a.h", "b.h"}, map[string]string{
-		"a.h": "#pragma once\nnamespace mylib { int A(int x); }\n",
-		"b.h": "#pragma once\nnamespace mylib { int B(int x); }\n",
-	}, [][]int{{0}, {1}})
+	f := newFixture(t, []string{"a.h"}, nil, [][]int{{0}})
+	f.writeHeader("inc/a.h", "#pragma once\nnamespace mylib { int A(int x); }\n")
+	f.writeHeader("inc/b.h", "#pragma once\nnamespace mylib { int B(int x); }\n")
 
-	if stderr, err := f.runParseHeaders("--header", "a.h", "--header", "b.h"); err != nil {
+	if stderr, err := f.runParseHeaders("--header", "inc/a.h", "--header", "inc/b.h"); err != nil {
 		t.Fatalf("parse-headers: %v\nstderr:\n%s", err, stderr)
 	}
 	spec, err := apispec.Load(f.root)
 	if err != nil {
 		t.Fatalf("load api-spec: %v", err)
 	}
-	var got []string
+	got := map[string]string{}
 	for _, fn := range spec.Functions {
-		got = append(got, fn.QualName)
+		got[fn.QualName] = fn.SourceFile
 	}
-	slices.Sort(got)
-	if want := []string{"mylib::A", "mylib::B"}; !slices.Equal(got, want) {
-		t.Errorf("functions = %v, want %v", got, want)
+	want := map[string]string{"mylib::A": "inc/a.h", "mylib::B": "inc/b.h"}
+	if !maps.Equal(got, want) {
+		t.Errorf("functions (qual name -> source_file) = %v, want %v", got, want)
+	}
+}
+
+func (f *fixture) writeHeader(rel, body string) {
+	f.t.Helper()
+	path := filepath.Join(f.root, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		f.t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		f.t.Fatalf("write %s: %v", rel, err)
+	}
+}
+
+func TestParseHeaders_ExplicitHeaders_RecordTypedPaths(t *testing.T) {
+	f := newFixture(t, []string{"a.h"}, nil, [][]int{{0}})
+	f.writeHeader("inc/b.h", "int b(void);\n")
+	rec := f.installBatchRecorder()
+
+	if stderr, err := f.runParseHeaders("--header", "a.h", "--header", "./inc/b.h"); err != nil {
+		t.Fatalf("parse-headers: %v\nstderr:\n%s", err, stderr)
+	}
+	root, err := filepath.EvalSymlinks(f.root)
+	if err != nil {
+		t.Fatalf("resolve root: %v", err)
+	}
+	want := map[string]string{
+		filepath.Join(root, "a.h"):     "a.h",
+		filepath.Join(root, "inc/b.h"): "inc/b.h",
+	}
+	if len(rec.records) == 0 || !maps.Equal(rec.records[0], want) {
+		t.Errorf("records = %v, want %v", rec.records, want)
 	}
 }

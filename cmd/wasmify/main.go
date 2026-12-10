@@ -61,13 +61,22 @@ func wasmifyVersion() string {
 // a second `IncludeExternalClasses` knob.
 var runBatchAllowedExternalClasses []string
 
+// runBatchRecords maps a target header, as it appears in a batch, to the
+// name its declarations record as SourceFile (see clangast.ParseOptions).
+// --header records the path as typed, so the umbrella's absolute path does
+// not end up in api-spec.json and the bridge's #includes.
+var runBatchRecords map[string]string
+
 // Production calls go through the default implementation below.
 var runBatchClang = func(clangPath, umbrellaFile string, batch []string, compileFlags []string) (*apispec.APISpec, error) {
 	reader, cleanup, err := clangast.DumpASTStream(clangPath, umbrellaFile, compileFlags)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start clang: %w", err)
 	}
-	spec, err := clangast.ParseStreamMultiWithOptions(reader, batch, runBatchAllowedExternalClasses)
+	spec, err := clangast.ParseStreamWithOptions(reader, batch, clangast.ParseOptions{
+		AllowedExternalClasses: runBatchAllowedExternalClasses,
+		Records:                runBatchRecords,
+	})
 	if waitErr := cleanup(); waitErr != nil && err == nil {
 		err = waitErr
 	}
@@ -1859,19 +1868,25 @@ func cmdParseHeaders(args []string) error {
 			return fmt.Errorf("--header %s: is a directory", h)
 		}
 	}
+	// The umbrella header lives in a temp dir, so its #includes need
+	// absolute paths; the declarations still record each path as typed.
+	runBatchRecords = nil
+	if explicitHeaders {
+		runBatchRecords = make(map[string]string, len(headerFiles))
+	}
+	for i, h := range headerFiles {
+		abs, err := filepath.Abs(h)
+		if err != nil {
+			return fmt.Errorf("--header %s: %w", h, err)
+		}
+		runBatchRecords[abs] = filepath.Clean(h)
+		headerFiles[i] = abs
+	}
 	var headerGroups [][]string
 	if len(headerFiles) > 1 {
 		// Explicit headers form one group, as if one compile step had
 		// included them all; the umbrella merge still splits them if they
-		// conflict. The umbrella header lives in a temp dir, so its
-		// #includes need absolute paths.
-		for i, h := range headerFiles {
-			abs, err := filepath.Abs(h)
-			if err != nil {
-				return fmt.Errorf("--header %s: %w", h, err)
-			}
-			headerFiles[i] = abs
-		}
+		// conflict.
 		headerGroups = [][]string{headerFiles}
 	}
 	if len(headerFiles) == 0 {
@@ -1994,6 +2009,9 @@ func cmdParseHeaders(args []string) error {
 				return nil
 			}
 			if missing := headersMissingFromBatches(headerFiles, batches); len(missing) > 0 {
+				for i, h := range missing {
+					missing[i] = runBatchRecords[h]
+				}
 				return fmt.Errorf("--header: does not compile with the build's flags: %s", strings.Join(missing, ", "))
 			}
 			return nil
@@ -2125,7 +2143,7 @@ func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []st
 		}
 		fmt.Fprintf(os.Stderr, "[parse-headers] Batch %d/%d: %d headers\n", i+1, len(batches), len(batch))
 
-		digest, err := parsecache.ComputeBatchDigest(batch, compileFlags, version)
+		digest, err := parsecache.ComputeBatchDigestWithRecords(batch, runBatchRecords, compileFlags, version)
 		if err != nil {
 			// Fall through to clang on digest failure — we lose cache
 			// participation for this batch but the build can still complete.
