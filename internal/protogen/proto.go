@@ -680,7 +680,13 @@ func collectReferencedHandleTypes(spec *apispec.APISpec, functions []apispec.Fun
 		if t.Kind == apispec.TypeHandle || t.Kind == apispec.TypeValue {
 			add(t.Name)
 		}
-		if t.Inner != nil && (t.Inner.Kind == apispec.TypeHandle || t.Inner.Kind == apispec.TypeValue) {
+		// Only a vector's elements are on the wire; any other template
+		// carries its first argument in Inner as well (see the parser).
+		if vec, ok := errorWrapperVectorPayload(t); ok {
+			t = vec
+		}
+		if t.Kind == apispec.TypeVector && t.Inner != nil &&
+			(t.Inner.Kind == apispec.TypeHandle || t.Inner.Kind == apispec.TypeValue) {
 			add(t.Inner.Name)
 		}
 	}
@@ -2070,6 +2076,12 @@ func mapNestedEnumToProtoEnum(name string) string {
 }
 
 func typeRefToProto(ref apispec.TypeRef) string {
+	// An ErrorTypes wrapper over a vector is `repeated E`, as for a plain
+	// vector return; the bridge writes it element by element. The parser
+	// makes a referenced wrapper a handle, hence before the kind switch.
+	if vec, ok := errorWrapperVectorPayload(ref); ok {
+		return typeRefToProto(vec)
+	}
 	switch ref.Kind {
 	case apispec.TypePrimitive:
 		return primitiveToPbType(ref.Name)
@@ -2155,11 +2167,6 @@ func typeRefToProto(ref apispec.TypeRef) string {
 		// standard `string error = 15` field on every callback
 		// response, so on the wire there's nothing to add.
 		if inner, ok := statusOrInnerType(ref); ok {
-			// A vector payload is `repeated E`, as for a plain vector
-			// return; the bridge writes it element by element.
-			if elem, ok := vectorElemSpelling(inner); ok {
-				return "repeated " + statusOrVectorElemProto(elem)
-			}
 			return statusOrPayloadProto(inner)
 		}
 		// Library-specific string aliases (ExtraStringTypes, e.g.
@@ -2250,17 +2257,6 @@ func statusOrPayloadProto(inner string) string {
 		return name
 	}
 	return "bytes"
-}
-
-// statusOrVectorElemProto is the proto type of the elements of a
-// StatusOr-like wrapper's `std::vector<E>` payload, matching what
-// vectorElemTypeRef makes the bridge write.
-func statusOrVectorElemProto(elem string) string {
-	ref := vectorElemTypeRef(elem)
-	if ref.Kind == apispec.TypeHandle {
-		return statusOrPayloadProto(elem)
-	}
-	return typeRefToProto(*ref)
 }
 
 // primitiveToPbType maps C primitive type names to Protobuf types.

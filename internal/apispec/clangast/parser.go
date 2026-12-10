@@ -2929,10 +2929,13 @@ func (p *Parser) classifyType(qualType string) apispec.TypeRef {
 	case isStringType(t):
 		ref.Kind = apispec.TypeString
 
+	// A spelling that goes on after the template's closing `>` names a
+	// member of the vector (`std::vector<int>::size_type`, an iterator).
 	case (strings.HasPrefix(t, "std::vector<") || strings.HasPrefix(t, "vector<")) &&
-		!strings.Contains(t, "::iterator") && !strings.Contains(t, "::const_iterator"):
+		strings.HasSuffix(t, ">"):
 		ref.Kind = apispec.TypeVector
-		inner := extractTemplateArg(t)
+		// The element only: `std::vector<E, Alloc>` names an allocator too.
+		inner := firstTemplateArg(t)
 		if inner != "" {
 			innerRef := p.classifyType(inner)
 			ref.Inner = &innerRef
@@ -2951,9 +2954,57 @@ func (p *Parser) classifyType(qualType string) apispec.TypeRef {
 			// Could be value type, enum, or unknown class
 			ref.Kind = apispec.TypeValue
 		}
+		// A class template's first type argument is its payload for the
+		// wrappers a generator unwraps (absl::StatusOr<T> and the like;
+		// which templates those are is the generator's configuration).
+		// Classifying it here keeps the generator from re-parsing the
+		// spelling, with rules that drift from these.
+		if arg := firstTemplateArg(t); isTypeArgument(arg) {
+			inner := p.classifyType(arg)
+			ref.Inner = &inner
+		}
 	}
 
 	return ref
+}
+
+// isTypeArgument reports whether a template argument spells a type rather
+// than a value (`64`, `-1`, `true`, `sizeof(int)`).
+func isTypeArgument(arg string) bool {
+	if arg == "" || arg == "true" || arg == "false" || strings.Contains(arg, "(") {
+		return false
+	}
+	c := arg[0]
+	return c != '-' && (c < '0' || c > '9')
+}
+
+// firstTemplateArg returns the first template argument of a class template
+// spelling `X<A, B>`, or "" when t is not one (including `X<A>::member`).
+func firstTemplateArg(t string) string {
+	open := strings.Index(t, "<")
+	if open < 0 || !strings.HasSuffix(t, ">") {
+		return ""
+	}
+	depth := 0
+	for i := open + 1; i < len(t); i++ {
+		switch t[i] {
+		case '<', '(':
+			depth++
+		case '>', ')':
+			if depth == 0 {
+				if i != len(t)-1 {
+					return ""
+				}
+				return strings.TrimSpace(t[open+1 : i])
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				return strings.TrimSpace(t[open+1 : i])
+			}
+		}
+	}
+	return ""
 }
 
 func isPrimitiveType(t string) bool {

@@ -104,12 +104,8 @@ func TestGenerateBridge_VectorOfHandlesByConstRef_BorrowsElements(t *testing.T) 
 
 func TestGenerateBridge_StatusOrVectorOfHandles_HeapCopiesElements(t *testing.T) {
 	spec := widgetSpec([]apispec.Function{{
-		Name: "MakeMany",
-		ReturnType: apispec.TypeRef{
-			Kind:     apispec.TypeValue,
-			Name:     "absl::StatusOr<std::vector<mylib::Widget>>",
-			QualType: "absl::StatusOr<std::vector<mylib::Widget>>",
-		},
+		Name:       "MakeMany",
+		ReturnType: parsedReturnType(t, "absl::StatusOr<std::vector<mylib::Widget>>"),
 	}}, nil)
 	body := methodBody(t, GenerateBridgeWithConfig(spec, "mylib", "", statusOrBridgeConfig), "MakeMany")
 
@@ -124,12 +120,8 @@ func TestGenerateBridge_StatusOrVectorOfHandles_HeapCopiesElements(t *testing.T)
 
 func TestGenerateProto_StatusOrVectorOfHandles_Repeated(t *testing.T) {
 	spec := widgetSpec([]apispec.Function{{
-		Name: "MakeMany",
-		ReturnType: apispec.TypeRef{
-			Kind:     apispec.TypeValue,
-			Name:     "absl::StatusOr<std::vector<mylib::Widget>>",
-			QualType: "absl::StatusOr<std::vector<mylib::Widget>>",
-		},
+		Name:       "MakeMany",
+		ReturnType: parsedReturnType(t, "absl::StatusOr<std::vector<mylib::Widget>>"),
 	}}, nil)
 	output := GenerateProtoWithConfig(spec, "mylib", statusOrBridgeConfig)
 
@@ -185,12 +177,8 @@ func TestGenerateBridge_VectorOfUniquePtrByConstRef_BorrowsElements(t *testing.T
 
 func TestGenerateBridge_StatusOrVectorOfUniquePtr_ReleasesElements(t *testing.T) {
 	spec := widgetSpec([]apispec.Function{{
-		Name: "MakeMany",
-		ReturnType: apispec.TypeRef{
-			Kind:     apispec.TypeValue,
-			Name:     "absl::StatusOr<std::vector<std::unique_ptr<mylib::Widget>>>",
-			QualType: "absl::StatusOr<std::vector<std::unique_ptr<mylib::Widget>>>",
-		},
+		Name:       "MakeMany",
+		ReturnType: parsedReturnType(t, "absl::StatusOr<std::vector<std::unique_ptr<mylib::Widget>>>"),
 	}}, nil)
 	body := methodBody(t, GenerateBridgeWithConfig(spec, "mylib", "", statusOrBridgeConfig), "MakeMany")
 
@@ -201,15 +189,9 @@ func TestGenerateBridge_StatusOrVectorOfUniquePtr_ReleasesElements(t *testing.T)
 
 func TestGenerateBridge_StatusOrVectorByConstRef_BorrowsElements(t *testing.T) {
 	spec := widgetSpec([]apispec.Function{{
-		Name:    "Cached",
-		IsConst: true,
-		ReturnType: apispec.TypeRef{
-			Kind:     apispec.TypeValue,
-			Name:     "absl::StatusOr<std::vector<mylib::Widget>>",
-			QualType: "const absl::StatusOr<std::vector<mylib::Widget>> &",
-			IsConst:  true,
-			IsRef:    true,
-		},
+		Name:       "Cached",
+		IsConst:    true,
+		ReturnType: parsedReturnType(t, "const absl::StatusOr<std::vector<mylib::Widget>> &"),
 	}}, nil)
 	body := methodBody(t, GenerateBridgeWithConfig(spec, "mylib", "", statusOrBridgeConfig), "Cached")
 
@@ -224,20 +206,123 @@ func TestTrampolineReturnSupported_StatusOrVectorUnsupported(t *testing.T) {
 	bridgeConfig = statusOrBridgeConfig
 	defer func() { bridgeConfig = prev }()
 
-	ret := apispec.TypeRef{
-		Kind:     apispec.TypeValue,
-		Name:     "absl::StatusOr<std::vector<mylib::Widget>>",
-		QualType: "absl::StatusOr<std::vector<mylib::Widget>>",
-	}
+	ret := parsedReturnType(t, "absl::StatusOr<std::vector<mylib::Widget>>")
 	// The trampoline reads one handle, but the callback response
 	// carries the vector as a repeated field.
 	if trampolineReturnSupported(ret) {
 		t.Errorf("StatusOr<vector<T>> trampoline return should be unsupported")
 	}
-	single := ret
-	single.Name = "absl::StatusOr<mylib::Widget>"
-	single.QualType = "absl::StatusOr<mylib::Widget>"
+	single := parsedReturnType(t, "absl::StatusOr<mylib::Widget>")
 	if !trampolineReturnSupported(single) {
 		t.Errorf("StatusOr<T> trampoline return should stay supported")
+	}
+}
+
+// A by-value vector of a class with a deleted operator new cannot move its
+// elements to the heap; the method is left out instead of breaking the
+// whole bridge's compile.
+func TestGenerate_VectorOfNoNewClassByValue_MethodSkipped(t *testing.T) {
+	spec := widgetSpec([]apispec.Function{
+		{Name: "Arenas", ReturnType: apispec.TypeRef{
+			Kind:     apispec.TypeVector,
+			Name:     "std::vector<mylib::Arena>",
+			QualType: "std::vector<mylib::Arena>",
+			Inner:    &apispec.TypeRef{Kind: apispec.TypeHandle, Name: "mylib::Arena", QualType: "mylib::Arena"},
+		}},
+		{Name: "FillArenas", ReturnType: apispec.TypeRef{Kind: apispec.TypeVoid, Name: "void"}, Params: []apispec.Param{{
+			Name: "out",
+			Type: apispec.TypeRef{
+				Kind:      apispec.TypeVector,
+				Name:      "std::vector<mylib::Arena>",
+				QualType:  "std::vector<mylib::Arena> *",
+				IsPointer: true,
+				Inner:     &apispec.TypeRef{Kind: apispec.TypeHandle, Name: "mylib::Arena", QualType: "mylib::Arena"},
+			},
+		}}},
+		{Name: "ArenasRef", IsConst: true, ReturnType: apispec.TypeRef{
+			Kind:     apispec.TypeVector,
+			Name:     "std::vector<mylib::Arena>",
+			QualType: "const std::vector<mylib::Arena> &",
+			IsConst:  true,
+			IsRef:    true,
+			Inner:    &apispec.TypeRef{Kind: apispec.TypeHandle, Name: "mylib::Arena", QualType: "mylib::Arena"},
+		}},
+	}, nil)
+	spec.Classes = append(spec.Classes, apispec.Class{
+		Name:                  "Arena",
+		QualName:              "mylib::Arena",
+		Namespace:             "mylib",
+		IsHandle:              true,
+		HasPublicDtor:         true,
+		HasDeletedOperatorNew: true,
+		SourceFile:            "mylib/widget.h",
+	})
+
+	bridge := GenerateBridgeWithConfig(spec, "mylib", "", BridgeConfig{})
+	proto := GenerateProtoWithConfig(spec, "mylib", BridgeConfig{})
+	for _, name := range []string{"Arenas", "FillArenas"} {
+		if strings.Contains(bridge, "// "+name+"\n") || strings.Contains(proto, "rpc "+name+"(") {
+			t.Errorf("%s (a by-value vector of a no-new class, returned or output) is generated", name)
+		}
+	}
+	// Borrowing needs no allocation.
+	if !strings.Contains(bridge, "// ArenasRef\n") || !strings.Contains(proto, "rpc ArenasRef(") {
+		t.Errorf("ArenasRef (const& vector) is not generated")
+	}
+}
+
+// A vector payload the writer cannot serialise comes back as a line
+// comment; the else branch must not end on that line.
+func TestGenerateBridge_StatusOrNestedVector_ClosesElseBranch(t *testing.T) {
+	spec := widgetSpec([]apispec.Function{{
+		Name:       "Nested",
+		ReturnType: parsedReturnType(t, "absl::StatusOr<std::vector<std::vector<mylib::Widget>>>"),
+	}}, nil)
+	body := methodBody(t, GenerateBridgeWithConfig(spec, "mylib", "", statusOrBridgeConfig), "Nested")
+	for _, line := range strings.Split(body, "\n") {
+		if strings.Contains(line, "//") && strings.Contains(line[strings.Index(line, "//"):], "}") {
+			t.Errorf("a closing brace is commented out: %q", line)
+		}
+	}
+}
+
+// The parser classifies a class template's first argument into Inner for
+// every template; only a vector's (or an ErrorTypes wrapper's vector
+// payload's) elements are on the wire, so only they need a message.
+func TestCollectReferencedHandleTypes_OnlyVectorElements(t *testing.T) {
+	optional := apispec.TypeRef{
+		Kind: apispec.TypeValue, Name: "mylib::Opt", QualType: "mylib::Opt",
+		Inner: &apispec.TypeRef{Kind: apispec.TypeValue, Name: "mylib::Hidden", QualType: "mylib::Hidden"},
+	}
+	vector := apispec.TypeRef{
+		Kind: apispec.TypeVector, Name: "std::vector<mylib::Shown>", QualType: "std::vector<mylib::Shown>",
+		Inner: &apispec.TypeRef{Kind: apispec.TypeValue, Name: "mylib::Shown", QualType: "mylib::Shown"},
+	}
+	refs := collectReferencedHandleTypes(&apispec.APISpec{}, []apispec.Function{
+		{Name: "A", ReturnType: optional},
+		{Name: "B", ReturnType: vector},
+	})
+	if refs["Hidden"] {
+		t.Errorf("a non-vector template's payload is collected: %v", refs)
+	}
+	if !refs["Shown"] {
+		t.Errorf("a vector's element is not collected: %v", refs)
+	}
+}
+
+// The call body binds a pointer to the wrapper as a pointer; the error
+// pattern and the payload must go through it.
+func TestGenerateBridge_StatusOrVectorByPointer_DerefsWrapper(t *testing.T) {
+	spec := widgetSpec([]apispec.Function{{
+		Name:       "Shared",
+		ReturnType: parsedReturnType(t, "absl::StatusOr<std::vector<mylib::Widget>> *"),
+	}}, nil)
+	body := methodBody(t, GenerateBridgeWithConfig(spec, "mylib", "", statusOrBridgeConfig), "Shared")
+
+	if strings.Contains(body, "_result.ok()") || !strings.Contains(body, "(*_result).ok()") {
+		t.Errorf("the error pattern does not dereference the wrapper pointer:\n%s", body)
+	}
+	if !strings.Contains(body, "if (_result) {") {
+		t.Errorf("a null wrapper pointer is dereferenced:\n%s", body)
 	}
 }

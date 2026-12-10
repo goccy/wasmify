@@ -117,6 +117,10 @@ func filterBridgeMethods(methods []apispec.Function) []apispec.Function {
 				skip = true
 				break
 			}
+			if !outputParamAllocatable(p) {
+				skip = true
+				break
+			}
 		}
 		if skip {
 			continue
@@ -1292,6 +1296,9 @@ func isBridgeableFunction(fn apispec.Function) bool {
 		return false
 	}
 	for _, p := range fn.Params {
+		if !outputParamAllocatable(p) {
+			return false
+		}
 		if !isUsableType(p.Type) {
 			return false
 		}
@@ -1324,7 +1331,35 @@ func isReturnableType(ref apispec.TypeRef) bool {
 	if ref.Kind == apispec.TypePrimitive && ref.IsPointer {
 		return false
 	}
+	if !handedOverElementsAllocatable(ref) {
+		return false
+	}
 	return isUsableType(ref)
+}
+
+// outputParamAllocatable is handedOverElementsAllocatable for what the
+// bridge writes of an output parameter; any other parameter passes.
+func outputParamAllocatable(p apispec.Param) bool {
+	return !isOutputParam(p) || handedOverElementsAllocatable(outputParamResult(p.Type))
+}
+
+// handedOverElementsAllocatable reports whether the bridge can hand over
+// the elements of a result it writes from its own vector: plain elements
+// are moved to the heap with `new`, which a class with a deleted
+// operator new does not allow, and the generated bridge would not compile.
+func handedOverElementsAllocatable(ref apispec.TypeRef) bool {
+	if vec, ok := errorWrapperVectorPayload(ref); ok {
+		ref = vec
+	}
+	if !vectorHandsOverElements(ref) {
+		return true
+	}
+	inner := *ref.Inner
+	if isSmartPointerType(cppTypeName(inner)) || isSmartPointerType(inner.Name) {
+		// Released, not allocated.
+		return true
+	}
+	return classNoNew == nil || !classNoNew[resolveTypeName(cppTypeName(inner))]
 }
 
 // isBridgeableClass checks if a class should be exposed as a handle service.
@@ -3129,6 +3164,25 @@ func readExprForSub(ref apispec.TypeRef, varName string) string {
 // writeReturnExpr returns the C++ statements to serialize a return value.
 // For handle types, handles by-pointer vs by-value returns differently.
 func writeReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) string {
+	// The parser makes a referenced wrapper (`const StatusOr<...>&`) a
+	// handle, so a vector payload is recognised whatever the kind.
+	if vec, ok := errorWrapperVectorPayload(ref); ok {
+		wrapper := varName
+		if ref.IsPointer {
+			wrapper = "(*" + varName + ")"
+		}
+		// matchErrorTypeBase reads the spelling statusOrInnerType gated
+		// on, so the pattern is found whenever the payload is.
+		code := strings.ReplaceAll(bridgeConfig.ErrorTypes[matchErrorTypeBase(ref)], "{result}", wrapper)
+		// On lines of its own: a vector the writer cannot serialise comes
+		// back as a `// TODO` line comment.
+		code += " else {\n" + writeVectorReturnExpr(vec, fieldNum, "(*"+wrapper+")") + "\n}"
+		if ref.IsPointer {
+			// A null wrapper writes nothing, as a null vector pointer does.
+			return "if (" + varName + ") {\n" + code + "\n}"
+		}
+		return code
+	}
 	switch ref.Kind {
 	case apispec.TypePrimitive:
 		cpp := cppPrimitiveType(ref.Name)
@@ -3206,7 +3260,7 @@ func writeReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) string {
 			// *_result to the response. Plain error types (absl::Status)
 			// carry no payload, so the error pattern alone is correct.
 			if inner, ok := statusOrInnerType(ref); ok {
-				if successWrite := writeStatusOrSuccessExpr(inner, ref.IsRef, fieldNum, varName); successWrite != "" {
+				if successWrite := writeStatusOrSuccessExpr(inner, fieldNum, varName); successWrite != "" {
 					return code + " else { " + successWrite + " }"
 				}
 			}
@@ -3352,23 +3406,30 @@ func vectorHandsOverElements(ref apispec.TypeRef) bool {
 // return value, or an output parameter with its pointer stripped, as the
 // bridge writes it — hands the handles it carries over to the caller.
 func resultHandsOverHandles(ref apispec.TypeRef) bool {
-	if inner, ok := statusOrInnerType(ref); ok {
-		vec, ok := statusOrPayloadVector(inner, ref.IsRef)
-		return ok && vectorHandsOverElements(vec)
+	if vec, ok := errorWrapperVectorPayload(ref); ok {
+		return vectorHandsOverElements(vec)
 	}
 	return vectorHandsOverElements(ref)
 }
 
-// statusOrPayloadVector is the vector a StatusOr-like wrapper's
-// `std::vector<E>` payload is written as; isRef tells whether the wrapper
-// outlives the call.
-func statusOrPayloadVector(inner string, isRef bool) (apispec.TypeRef, bool) {
-	elem, ok := vectorElemSpelling(inner)
-	if !ok {
+// errorWrapperVectorPayload returns the vector an ErrorTypes wrapper's
+// payload (`absl::StatusOr<std::vector<E>>`) is written as, from the
+// payload the parser classified into ref.Inner. A wrapper the caller only
+// refers to (`const StatusOr<...>&`, or a pointer) lends its elements.
+func errorWrapperVectorPayload(ref apispec.TypeRef) (apispec.TypeRef, bool) {
+	if ref.Inner == nil || ref.Inner.Kind != apispec.TypeVector {
 		return apispec.TypeRef{}, false
 	}
-	return apispec.TypeRef{Kind: apispec.TypeVector, IsRef: isRef, Inner: vectorElemTypeRef(elem)}, true
+	if _, ok := statusOrInnerType(ref); !ok {
+		return apispec.TypeRef{}, false
+	}
+	vec := *ref.Inner
+	if ref.IsRef || ref.IsPointer {
+		vec.IsRef = true
+	}
+	return vec, true
 }
+
 
 // writeValueReturnExpr emits C++ to serialize a POD/value struct return as
 // a nested submessage at fieldNum. It looks the class up in valueClasses to
@@ -5130,11 +5191,13 @@ func trampolineReturnSupported(t apispec.TypeRef) bool {
 	if isErrorOnlyReturnType(t) {
 		return true
 	}
-	if inner, ok := statusOrInnerType(t); ok {
+	if _, isVector := errorWrapperVectorPayload(t); isVector {
 		// writeStatusOrTrampolineRead reads one handle, but a vector
 		// payload arrives as a repeated field.
-		_, isVector := vectorElemSpelling(inner)
-		return !isVector
+		return false
+	}
+	if _, ok := statusOrInnerType(t); ok {
+		return true
 	}
 	if isViewOfStringType(t) {
 		// `absl::Span<const std::string>` — the trampoline
@@ -5218,17 +5281,10 @@ func statusOrInnerType(t apispec.TypeRef) (string, bool) {
 // safest degradation — the Go side observes (nil, nil) instead of a
 // crash). Adding a case here unbreaks the corresponding family of
 // bridge exports.
-func writeStatusOrSuccessExpr(inner string, isRef bool, fieldNum int, varName string) string {
+func writeStatusOrSuccessExpr(inner string, fieldNum int, varName string) string {
 	inner = strings.TrimSpace(inner)
 	if inner == "" {
 		return ""
-	}
-
-	// A vector payload is a repeated field, written element by element
-	// like a vector return: unless the wrapper is a reference, the
-	// vector is the StatusOr local, so its elements must not be borrowed.
-	if ref, ok := statusOrPayloadVector(inner, isRef); ok {
-		return writeVectorReturnExpr(ref, fieldNum, "(*"+varName+")")
 	}
 
 	// Pointer-to-handle (`T*`, `const T*`): the most common case for
@@ -5278,46 +5334,6 @@ func writeStatusOrSuccessExpr(inner string, isRef bool, fieldNum int, varName st
 	// By-value class payload — heap-allocate a copy via move so the
 	// emitted handle outlives the StatusOr local.
 	return fmt.Sprintf("_pw.write_handle(%d, reinterpret_cast<uint64_t>(new auto(std::move(*%s))));", fieldNum, varName)
-}
-
-// vectorElemSpelling returns the element spelling E of a `std::vector<E>`
-// spelling, as a StatusOr-like wrapper's template argument names it.
-func vectorElemSpelling(spelling string) (string, bool) {
-	s := strings.TrimSpace(spelling)
-	if !strings.HasPrefix(s, "std::vector<") && !strings.HasPrefix(s, "vector<") {
-		return "", false
-	}
-	elem := extractTemplateArgFromQualType(s)
-	// std::vector<E, Alloc>: the element is the first argument.
-	if first, _, ok := splitTemplateArgs(elem); ok {
-		elem = strings.TrimSpace(first)
-	}
-	return elem, elem != ""
-}
-
-// vectorElemTypeRef classifies a vector element spelling the way the parser
-// would have classified it inside a TypeVector, for the payloads that only
-// reach the generator as a template-argument string.
-func vectorElemTypeRef(elem string) *apispec.TypeRef {
-	bare := stripCppTypeQualifiers(elem)
-	isPointer := strings.HasSuffix(strings.TrimSpace(elem), "*")
-	switch {
-	case tryPrimitiveToPbType(bare) != "":
-		return &apispec.TypeRef{Kind: apispec.TypePrimitive, Name: bare}
-	case bare == "std::string" || bare == "string":
-		return &apispec.TypeRef{Kind: apispec.TypeString, Name: bare}
-	case enumQualNames[resolveTypeName(bare)]:
-		return &apispec.TypeRef{Kind: apispec.TypeEnum, Name: resolveTypeName(bare)}
-	}
-	if c := lookupValueClass(bare); c != nil && !c.IsHandle && !isPointer {
-		return &apispec.TypeRef{Kind: apispec.TypeValue, Name: bare, QualType: elem}
-	}
-	return &apispec.TypeRef{
-		Kind:      apispec.TypeHandle,
-		Name:      bare,
-		QualType:  elem,
-		IsPointer: isPointer,
-	}
 }
 
 // trampolineTypeDecl returns the C++ type used in the override's

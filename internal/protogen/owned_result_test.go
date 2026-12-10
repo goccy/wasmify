@@ -31,11 +31,7 @@ func TestGenerateProto_OwnedResult(t *testing.T) {
 		{Name: "Children", ReturnType: widgetVector(false, false, "std::vector<mylib::Widget>")},
 		{Name: "ChildrenRef", IsConst: true, ReturnType: widgetVector(true, true, "const std::vector<mylib::Widget> &")},
 		{Name: "ChildPointers", ReturnType: pointerVector},
-		{Name: "MakeMany", ReturnType: apispec.TypeRef{
-			Kind:     apispec.TypeValue,
-			Name:     "absl::StatusOr<std::vector<mylib::Widget>>",
-			QualType: "absl::StatusOr<std::vector<mylib::Widget>>",
-		}},
+		{Name: "MakeMany", ReturnType: parsedReturnType(t, "absl::StatusOr<std::vector<mylib::Widget>>")},
 		{
 			Name:       "ReleaseAll",
 			ReturnType: apispec.TypeRef{Kind: apispec.TypeVoid, Name: "void"},
