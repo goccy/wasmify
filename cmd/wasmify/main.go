@@ -61,13 +61,22 @@ func wasmifyVersion() string {
 // a second `IncludeExternalClasses` knob.
 var runBatchAllowedExternalClasses []string
 
+// runBatchRecords maps a target header, as it appears in a batch, to the
+// name its declarations record as SourceFile (see clangast.ParseOptions).
+// --header records the path as typed, so the umbrella's absolute path does
+// not end up in api-spec.json and the bridge's #includes.
+var runBatchRecords map[string]string
+
 // Production calls go through the default implementation below.
 var runBatchClang = func(clangPath, umbrellaFile string, batch []string, compileFlags []string) (*apispec.APISpec, error) {
 	reader, cleanup, err := clangast.DumpASTStream(clangPath, umbrellaFile, compileFlags)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start clang: %w", err)
 	}
-	spec, err := clangast.ParseStreamMultiWithOptions(reader, batch, runBatchAllowedExternalClasses)
+	spec, err := clangast.ParseStreamWithOptions(reader, batch, clangast.ParseOptions{
+		AllowedExternalClasses: runBatchAllowedExternalClasses,
+		Records:                runBatchRecords,
+	})
 	if waitErr := cleanup(); waitErr != nil && err == nil {
 		err = waitErr
 	}
@@ -1836,7 +1845,54 @@ func cmdParseHeaders(args []string) error {
 	// compatible; headers across groups may conflict (e.g., different
 	// typedef for the same name). We use these groups to build safe
 	// umbrella headers.
+	var bridge *state.BridgeConfig
+	if s, err := state.Load(outDir); err == nil && s != nil {
+		bridge = s.Bridge
+	}
+	// bridge.ExternalTypes drives the parser allow-list: classes whose
+	// qualified name appears here are retained even when declared in
+	// non-project headers. This subsumes the older IncludeExternalHeaders /
+	// IncludeExternalClasses workaround for the common case where the user
+	// has already declared the type permitted in I/F signatures. It decides
+	// which declarations to keep, not which headers to parse, so it applies
+	// to --header too.
+	runBatchAllowedExternalClasses = nil
+	if bridge != nil && len(bridge.ExternalTypes) > 0 {
+		runBatchAllowedExternalClasses = append([]string(nil), bridge.ExternalTypes...)
+		fmt.Fprintf(os.Stderr, "[parse-headers] External classes allowed via bridge.ExternalTypes: %d\n", len(runBatchAllowedExternalClasses))
+	}
+
+	explicitHeaders := len(headerFiles) > 0
+	for _, h := range headerFiles {
+		fi, err := os.Stat(h)
+		if err != nil {
+			return fmt.Errorf("--header %s: %w", h, err)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("--header %s: is a directory", h)
+		}
+	}
+	// The umbrella header lives in a temp dir, so its #includes need
+	// absolute paths; the declarations still record each path as typed.
+	runBatchRecords = nil
+	if explicitHeaders {
+		runBatchRecords = make(map[string]string, len(headerFiles))
+	}
+	for i, h := range headerFiles {
+		abs, err := filepath.Abs(h)
+		if err != nil {
+			return fmt.Errorf("--header %s: %w", h, err)
+		}
+		runBatchRecords[abs] = filepath.Clean(h)
+		headerFiles[i] = abs
+	}
 	var headerGroups [][]string
+	if len(headerFiles) > 1 {
+		// Explicit headers form one group, as if one compile step had
+		// included them all; the umbrella merge still splits them if they
+		// conflict.
+		headerGroups = [][]string{headerFiles}
+	}
 	if len(headerFiles) == 0 {
 		if b == nil {
 			return fmt.Errorf("no --header specified and build.json not found. Run 'wasmify generate-build' first or specify --header")
@@ -1848,26 +1904,12 @@ func cmdParseHeaders(args []string) error {
 		// their methods parsed alongside the project headers. Each
 		// config entry is matched as a path substring against the
 		// .d file dependency lines.
-		// bridge.ExternalTypes drives the parser allow-list: classes
-		// whose qualified name appears here are retained even when
-		// declared in non-project headers. This subsumes the older
-		// IncludeExternalHeaders / IncludeExternalClasses workaround
-		// for the common case where the user has already declared the
-		// type permitted in I/F signatures.
-		runBatchAllowedExternalClasses = nil
-		if s, err := state.Load(outDir); err == nil &&
-			s != nil && s.Bridge != nil {
-			if len(s.Bridge.ExternalTypes) > 0 {
-				runBatchAllowedExternalClasses = append([]string(nil), s.Bridge.ExternalTypes...)
-				fmt.Fprintf(os.Stderr, "[parse-headers] External classes allowed via bridge.ExternalTypes: %d\n", len(runBatchAllowedExternalClasses))
+		if bridge != nil && len(bridge.IncludeExternalHeaders) > 0 {
+			extras := externalHeadersFromBuild(b, bridge.IncludeExternalHeaders)
+			for h := range extras {
+				projectHeaders[h] = true
 			}
-			if len(s.Bridge.IncludeExternalHeaders) > 0 {
-				extras := externalHeadersFromBuild(b, s.Bridge.IncludeExternalHeaders)
-				for h := range extras {
-					projectHeaders[h] = true
-				}
-				fmt.Fprintf(os.Stderr, "[parse-headers] External headers (from IncludeExternalHeaders): %d files\n", len(extras))
-			}
+			fmt.Fprintf(os.Stderr, "[parse-headers] External headers (from IncludeExternalHeaders): %d files\n", len(extras))
 		}
 		headerFiles, headerGroups = discoverProjectHeadersFromBuild(absPath, b, projectHeaders)
 		if len(headerFiles) == 0 {
@@ -1906,14 +1948,9 @@ func cmdParseHeaders(args []string) error {
 	if len(headerFiles) == 1 {
 		// Single header: direct processing
 		fmt.Fprintf(os.Stderr, "[parse-headers] Parsing: %s\n", headerFiles[0])
-		reader, cleanup, err := clangast.DumpASTStream(clangPath, headerFiles[0], compileFlags)
-		if err != nil {
-			return fmt.Errorf("failed to start clang: %w", err)
-		}
-		merged, err = clangast.ParseStream(reader, headerFiles[0])
-		if waitErr := cleanup(); waitErr != nil && err == nil {
-			err = waitErr
-		}
+		// The header is its own umbrella: parse it as a one-header batch,
+		// with the same options as any batch.
+		merged, err = runBatchClang(clangPath, headerFiles[0], headerFiles, compileFlags)
 		if err != nil {
 			return fmt.Errorf("failed to parse header: %w", err)
 		}
@@ -1936,9 +1973,17 @@ func cmdParseHeaders(args []string) error {
 		//    whose headers' bytes + flags are unchanged.
 		version := wasmifyVersion()
 
+		// An --header run is a side trip from the auto-discovery runs, so
+		// it keeps its own cache: sharing one would make each kind of run
+		// overwrite the other's groups.json and prune the other's batches.
+		cacheRoot := dataDir
+		if explicitHeaders {
+			cacheRoot = filepath.Join(dataDir, "cache", "explicit-headers")
+		}
+
 		// --force / --no-cache nukes everything before we begin.
 		if forceRebuild {
-			if err := parsecache.ResetCache(dataDir); err != nil {
+			if err := parsecache.ResetCache(cacheRoot); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: reset cache: %v\n", err)
 			}
 		}
@@ -1948,7 +1993,7 @@ func cmdParseHeaders(args []string) error {
 		var batches [][]string
 		groupCacheHit := false
 		if !forceRebuild {
-			if existing, err := parsecache.LoadGroupCache(dataDir); err != nil {
+			if existing, err := parsecache.LoadGroupCache(cacheRoot); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: load groups.json: %v\n", err)
 			} else if existing != nil && existing.KeyDigest == groupKeyDigest {
 				batches = existing.Batches
@@ -1960,9 +2005,27 @@ func cmdParseHeaders(args []string) error {
 			batches = mergeCompatibleGroupsFn(clangPath, headerGroups, compileFlags)
 			fmt.Fprintf(os.Stderr, "[parse-headers] group cache miss; recomputed\n")
 		}
+		// The umbrella merge drops a header that does not compile on its
+		// own. For discovered headers that is a skip; a header the user
+		// named must not vanish from api-spec.json without a word.
+		checkNamedHeadersBatched := func(batches [][]string) error {
+			if !explicitHeaders {
+				return nil
+			}
+			if missing := headersMissingFromBatches(headerFiles, batches); len(missing) > 0 {
+				for i, h := range missing {
+					missing[i] = runBatchRecords[h]
+				}
+				return fmt.Errorf("--header: does not compile with the build's flags: %s", strings.Join(missing, ", "))
+			}
+			return nil
+		}
+		if err := checkNamedHeadersBatched(batches); err != nil {
+			return err
+		}
 		fmt.Fprintf(os.Stderr, "[parse-headers] Merged into %d umbrella batches\n", len(batches))
 
-		spec, hits, misses, batchDigests, err := runBatchesWithCache(clangPath, batches, compileFlags, version, dataDir, forceRebuild, groupCacheHit)
+		spec, hits, misses, batchDigests, err := runBatchesWithCache(clangPath, batches, compileFlags, version, cacheRoot, forceRebuild, groupCacheHit)
 		if err != nil {
 			// If the failure happened on a group-cache hit, the cached
 			// group structure may be stale (a content edit introduced an
@@ -1970,9 +2033,14 @@ func cmdParseHeaders(args []string) error {
 			// written). Drop groups.json, recompute, retry once.
 			if groupCacheHit {
 				fmt.Fprintf(os.Stderr, "[parse-headers] cached groups appear stale; recomputing and retrying once\n")
-				_ = os.Remove(filepath.Join(parsecache.CacheDir(dataDir), "groups.json"))
+				_ = os.Remove(filepath.Join(parsecache.CacheDir(cacheRoot), "groups.json"))
 				batches = mergeCompatibleGroupsFn(clangPath, headerGroups, compileFlags)
-				spec, hits, misses, batchDigests, err = runBatchesWithCache(clangPath, batches, compileFlags, version, dataDir, forceRebuild, false)
+				if err := checkNamedHeadersBatched(batches); err != nil {
+					return err
+				}
+				// The recomputed groups replace the dropped groups.json.
+				groupCacheHit = false
+				spec, hits, misses, batchDigests, err = runBatchesWithCache(clangPath, batches, compileFlags, version, cacheRoot, forceRebuild, false)
 			}
 			if err != nil {
 				return err
@@ -1980,26 +2048,6 @@ func cmdParseHeaders(args []string) error {
 		}
 		merged = spec
 		fmt.Fprintf(os.Stderr, "[parse-headers] batch cache: %d hit, %d miss\n", hits, misses)
-
-		// Re-run enum reclassification on the merged spec so that enum
-		// definitions living in one batch can be matched to TypeRefs from
-		// another batch (per-batch postProcessEnumTypes can't see the full
-		// enum universe). See the comment on PostProcessEnumTypes for why
-		// this is load-bearing for multi-batch parses.
-		clangast.PostProcessEnumTypes(merged)
-		// Same reasoning for handle-class promotion: a class definition
-		// might live in one batch while its by-value TypeRefs appear in
-		// another. Re-run after the full merge so cross-batch references
-		// are promoted to TypeHandle.
-		clangast.PostProcessHandleClasses(merged)
-		// Re-resolve any unqualified type spellings against the merged
-		// class / enum universe. The per-batch pass inside
-		// ParseStreamMultiWithOptions can only see classes from its own
-		// batch, so a method declared in batch A whose parameter type is
-		// defined in batch B would have stayed unqualified. Running the
-		// pass again on the merged spec gives every reference a chance to
-		// resolve against the full universe.
-		clangast.PostProcessQualifyShortNames(merged)
 
 		// Defer cache writes until after the spec is known good; if
 		// PostProcess panics or apispec.Save fails the next run will
@@ -2014,7 +2062,7 @@ func cmdParseHeaders(args []string) error {
 					CompileFlagsHash: compileFlagsHash,
 					Batches:          batches,
 				}
-				if err := parsecache.SaveGroupCache(dataDir, gc); err != nil {
+				if err := parsecache.SaveGroupCache(cacheRoot, gc); err != nil {
 					fmt.Fprintf(os.Stderr, "[parse-headers] warn: save groups.json: %v\n", err)
 				}
 			}
@@ -2024,11 +2072,32 @@ func cmdParseHeaders(args []string) error {
 					keep[d] = true
 				}
 			}
-			if err := parsecache.PruneStaleBatches(dataDir, keep); err != nil {
+			if err := parsecache.PruneStaleBatches(cacheRoot, keep); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: prune cache: %v\n", err)
 			}
 		}()
 	}
+
+	// Re-run enum reclassification on the merged spec so that enum
+	// definitions living in one batch can be matched to TypeRefs from
+	// another batch (per-batch postProcessEnumTypes can't see the full
+	// enum universe). See the comment on PostProcessEnumTypes for why
+	// this is load-bearing for multi-batch parses. A single header needs
+	// it too: the per-batch pass leaves short-name promotion off.
+	clangast.PostProcessEnumTypes(merged)
+	// Same reasoning for handle-class promotion: a class definition
+	// might live in one batch while its by-value TypeRefs appear in
+	// another. Re-run after the full merge so cross-batch references
+	// are promoted to TypeHandle.
+	clangast.PostProcessHandleClasses(merged)
+	// Re-resolve any unqualified type spellings against the merged
+	// class / enum universe. The per-batch pass inside
+	// ParseStreamMultiWithOptions can only see classes from its own
+	// batch, so a method declared in batch A whose parameter type is
+	// defined in batch B would have stayed unqualified. Running the
+	// pass again on the merged spec gives every reference a chance to
+	// resolve against the full universe.
+	clangast.PostProcessQualifyShortNames(merged)
 
 	if len(merged.Functions) == 0 && len(merged.Classes) == 0 && len(merged.Enums) == 0 {
 		return fmt.Errorf("no API declarations found in headers")
@@ -2059,14 +2128,14 @@ func cmdParseHeaders(args []string) error {
 
 // runBatchesWithCache iterates over umbrella batches, returning a merged
 // APISpec. For each batch it computes a digest over (headers + content +
-// flags + version); a hit on `<dataDir>/cache/parse-headers/batch-<digest>.json`
+// flags + version); a hit on `<cacheRoot>/cache/parse-headers/batch-<digest>.json`
 // short-circuits the clang invocation. On a miss it calls runBatchClang
 // and persists the result. The returned `digests` slice has one entry per
 // input batch (same index as `batches`); callers pass it to PruneStaleBatches
 // so unused cache files are reclaimed. `groupCacheHit` is informational —
 // it lets the caller decide whether a clang failure should trigger the
 // "cached groups stale" recovery path.
-func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []string, version, dataDir string, forceRebuild, groupCacheHit bool) (*apispec.APISpec, int, int, []string, error) {
+func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []string, version, cacheRoot string, forceRebuild, groupCacheHit bool) (*apispec.APISpec, int, int, []string, error) {
 	merged := &apispec.APISpec{}
 	dedup := newDeduplicator()
 	digests := make([]string, len(batches))
@@ -2078,7 +2147,7 @@ func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []st
 		}
 		fmt.Fprintf(os.Stderr, "[parse-headers] Batch %d/%d: %d headers\n", i+1, len(batches), len(batch))
 
-		digest, err := parsecache.ComputeBatchDigest(batch, compileFlags, version)
+		digest, err := parsecache.ComputeBatchDigestWithRecords(batch, runBatchRecords, compileFlags, version)
 		if err != nil {
 			// Fall through to clang on digest failure — we lose cache
 			// participation for this batch but the build can still complete.
@@ -2088,7 +2157,7 @@ func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []st
 		digests[i] = digest
 
 		if !forceRebuild && digest != "" {
-			if cached, err := parsecache.LoadBatchAPISpec(dataDir, digest); err != nil {
+			if cached, err := parsecache.LoadBatchAPISpec(cacheRoot, digest); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: load batch cache %s: %v\n", digest, err)
 			} else if cached != nil {
 				dedup.mergeAPISpec(merged, cached)
@@ -2107,7 +2176,7 @@ func runBatchesWithCache(clangPath string, batches [][]string, compileFlags []st
 			return nil, hits, misses, digests, fmt.Errorf("failed to parse headers (batch %d): %w", i+1, err)
 		}
 		if digest != "" {
-			if err := parsecache.SaveBatchAPISpec(dataDir, digest, spec); err != nil {
+			if err := parsecache.SaveBatchAPISpec(cacheRoot, digest, spec); err != nil {
 				fmt.Fprintf(os.Stderr, "[parse-headers] warn: save batch cache %s: %v\n", digest, err)
 			}
 		}
@@ -2442,6 +2511,24 @@ func checkUmbrellaCompiles(clangPath string, headers []string, compileFlags []st
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Run() == nil
+}
+
+// headersMissingFromBatches returns the headers that no batch contains,
+// in their given order.
+func headersMissingFromBatches(headers []string, batches [][]string) []string {
+	in := make(map[string]bool)
+	for _, b := range batches {
+		for _, h := range b {
+			in[h] = true
+		}
+	}
+	var missing []string
+	for _, h := range headers {
+		if !in[h] {
+			missing = append(missing, h)
+		}
+	}
+	return missing
 }
 
 func generateUmbrellaHeader(headerFiles []string) (string, error) {

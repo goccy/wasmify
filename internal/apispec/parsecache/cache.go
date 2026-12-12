@@ -174,11 +174,20 @@ func SaveGroupCache(dataDir string, c *GroupCache) error {
 // should treat the batch as a cache miss (digest unknown → cannot look
 // up an existing batch-*.json) and fall through to clang.
 func ComputeBatchDigest(batch []string, compileFlags []string, wasmifyVersion string) (string, error) {
+	return ComputeBatchDigestWithRecords(batch, nil, compileFlags, wasmifyVersion)
+}
+
+// ComputeBatchDigestWithRecords is ComputeBatchDigest for a batch whose
+// headers record a name of their own as SourceFile (records maps a header
+// to it). The cached spec carries those names, so they are part of the key;
+// without records the digest is ComputeBatchDigest's.
+func ComputeBatchDigestWithRecords(batch []string, records map[string]string, compileFlags []string, wasmifyVersion string) (string, error) {
 	version := resolveVersion(wasmifyVersion)
 
 	type entry struct {
-		Path string `json:"path"`
-		Hash string `json:"hash"`
+		Path   string `json:"path"`
+		Hash   string `json:"hash"`
+		Record string `json:"record,omitempty"`
 	}
 	entries := make([]entry, 0, len(batch))
 	for _, path := range batch {
@@ -186,7 +195,7 @@ func ComputeBatchDigest(batch []string, compileFlags []string, wasmifyVersion st
 		if err != nil {
 			return "", fmt.Errorf("hash %s: %w", path, err)
 		}
-		entries = append(entries, entry{Path: path, Hash: hash})
+		entries = append(entries, entry{Path: path, Hash: hash, Record: records[path]})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 
