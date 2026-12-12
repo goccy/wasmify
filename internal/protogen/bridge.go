@@ -117,6 +117,10 @@ func filterBridgeMethods(methods []apispec.Function) []apispec.Function {
 				skip = true
 				break
 			}
+			if !outputParamAllocatable(p) {
+				skip = true
+				break
+			}
 		}
 		if skip {
 			continue
@@ -1292,6 +1296,9 @@ func isBridgeableFunction(fn apispec.Function) bool {
 		return false
 	}
 	for _, p := range fn.Params {
+		if !outputParamAllocatable(p) {
+			return false
+		}
 		if !isUsableType(p.Type) {
 			return false
 		}
@@ -1324,7 +1331,35 @@ func isReturnableType(ref apispec.TypeRef) bool {
 	if ref.Kind == apispec.TypePrimitive && ref.IsPointer {
 		return false
 	}
+	if !handedOverElementsAllocatable(ref) {
+		return false
+	}
 	return isUsableType(ref)
+}
+
+// outputParamAllocatable is handedOverElementsAllocatable for what the
+// bridge writes of an output parameter; any other parameter passes.
+func outputParamAllocatable(p apispec.Param) bool {
+	return !isOutputParam(p) || handedOverElementsAllocatable(outputParamResult(p.Type))
+}
+
+// handedOverElementsAllocatable reports whether the bridge can hand over
+// the elements of a result it writes from its own vector: plain elements
+// are moved to the heap with `new`, which a class with a deleted
+// operator new does not allow, and the generated bridge would not compile.
+func handedOverElementsAllocatable(ref apispec.TypeRef) bool {
+	if vec, ok := errorWrapperVectorPayload(ref); ok {
+		ref = vec
+	}
+	if !vectorHandsOverElements(ref) {
+		return true
+	}
+	inner := *ref.Inner
+	if isSmartPointerType(cppTypeName(inner)) || isSmartPointerType(inner.Name) {
+		// Released, not allocated.
+		return true
+	}
+	return classNoNew == nil || !classNoNew[resolveTypeName(cppTypeName(inner))]
 }
 
 // isBridgeableClass checks if a class should be exposed as a handle service.
@@ -3129,6 +3164,25 @@ func readExprForSub(ref apispec.TypeRef, varName string) string {
 // writeReturnExpr returns the C++ statements to serialize a return value.
 // For handle types, handles by-pointer vs by-value returns differently.
 func writeReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) string {
+	// The parser makes a referenced wrapper (`const StatusOr<...>&`) a
+	// handle, so a vector payload is recognised whatever the kind.
+	if vec, ok := errorWrapperVectorPayload(ref); ok {
+		wrapper := varName
+		if ref.IsPointer {
+			wrapper = "(*" + varName + ")"
+		}
+		// matchErrorTypeBase reads the spelling statusOrInnerType gated
+		// on, so the pattern is found whenever the payload is.
+		code := strings.ReplaceAll(bridgeConfig.ErrorTypes[matchErrorTypeBase(ref)], "{result}", wrapper)
+		// On lines of its own: a vector the writer cannot serialise comes
+		// back as a `// TODO` line comment.
+		code += " else {\n" + writeVectorReturnExpr(vec, fieldNum, "(*"+wrapper+")") + "\n}"
+		if ref.IsPointer {
+			// A null wrapper writes nothing, as a null vector pointer does.
+			return "if (" + varName + ") {\n" + code + "\n}"
+		}
+		return code
+	}
 	switch ref.Kind {
 	case apispec.TypePrimitive:
 		cpp := cppPrimitiveType(ref.Name)
@@ -3224,6 +3278,11 @@ func writeReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) string {
 // into the response writer. Repeated primitive/enum types use packed
 // encoding via ProtoWriter's write_repeated_* helpers; repeated strings and
 // handles use one tag per element.
+//
+// ref.IsRef tells whether varName refers to a vector that outlives the
+// call (a `const std::vector<T>&` return, a field) or is the dispatch
+// function's own local (a by-value return): handles may borrow elements
+// of the former, but must not point into the latter.
 func writeVectorReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) string {
 	if ref.Inner == nil {
 		return fmt.Sprintf("// TODO: serialize vector (unknown element type) %s", ref.Name)
@@ -3236,6 +3295,8 @@ func writeVectorReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) st
 		deref := "(*" + varName + ")"
 		refNoPtr := ref
 		refNoPtr.IsPointer = false
+		// The pointee is not ours: borrow its elements as from a reference.
+		refNoPtr.IsRef = true
 		return fmt.Sprintf("if (%s) { %s }", varName, writeVectorReturnExpr(refNoPtr, fieldNum, deref))
 	}
 	inner := *ref.Inner
@@ -3269,12 +3330,8 @@ func writeVectorReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) st
 		// Two sub-cases:
 		//   vector<T*> / vector<const T*>: iterate as-is and write each
 		//       non-null pointer directly.
-		//   vector<T>  (T is a handle-promoted encapsulated class): each
-		//       element lives on the vector's stack and would die when
-		//       _result goes out of scope. Heap-copy each element so the
-		//       caller receives stable handle pointers. Requires T to
-		//       have an accessible copy constructor and operator new —
-		//       bridgeable-type filters should already enforce this.
+		//   vector<T>  (T is a handle-promoted encapsulated class): see
+		//       the end of this case.
 		if inner.IsPointer {
 			return fmt.Sprintf("for (auto* _h : %s) { if (_h) _pw.write_handle(%d, reinterpret_cast<uint64_t>(_h)); }", varName, fieldNum)
 		}
@@ -3290,15 +3347,25 @@ func writeVectorReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) st
 			return fmt.Sprintf("for (const auto& _elem : %s) { _pw.write_handle(%d, reinterpret_cast<uint64_t>(new auto(_elem))); }", varName, fieldNum)
 		}
 		if isSmartPointerType(cppTypeName(inner)) || isSmartPointerType(innerName) {
-			// unique_ptr<T>: non-owning access via .get(). We use const
-			// iteration because the source may be a `const vector&` (e.g.,
-			// returned from a getter); calling .release() would require
-			// mutation and fail for const containers. The caller receives
-			// a non-owning raw pointer valid for the lifetime of the owner.
-			return fmt.Sprintf("for (const auto& _elem : %s) { _pw.write_handle(%d, reinterpret_cast<uint64_t>(_elem.get())); }", varName, fieldNum)
+			// unique_ptr<T>: a referenced vector keeps owning its
+			// elements, so the handles borrow them via .get(). A by-value
+			// result destroys its unique_ptrs with it: release them so
+			// the objects outlive the call.
+			if !vectorHandsOverElements(ref) {
+				return fmt.Sprintf("for (const auto& _elem : %s) { _pw.write_handle(%d, reinterpret_cast<uint64_t>(_elem.get())); }", varName, fieldNum)
+			}
+			return fmt.Sprintf("for (auto& _elem : %s) { _pw.write_handle(%d, reinterpret_cast<uint64_t>(_elem.release())); }", varName, fieldNum)
 		}
-		// Non-pointer, non-smart-pointer handle: take address of element
-		return fmt.Sprintf("for (const auto& _elem : %s) { _pw.write_handle(%d, reinterpret_cast<uint64_t>(&_elem)); }", varName, fieldNum)
+		// Plain vector<T> elements. A referenced vector outlives the
+		// call, so the handles borrow its elements. A by-value result
+		// is the dispatch function's local and its elements die with
+		// it: move each one to the heap so the caller owns a stable
+		// object. Requires T to be move- or copy-constructible, which
+		// a by-value vector<T> already needs.
+		if !vectorHandsOverElements(ref) {
+			return fmt.Sprintf("for (const auto& _elem : %s) { _pw.write_handle(%d, reinterpret_cast<uint64_t>(&_elem)); }", varName, fieldNum)
+		}
+		return fmt.Sprintf("for (auto& _elem : %s) { _pw.write_handle(%d, reinterpret_cast<uint64_t>(new auto(std::move(_elem)))); }", varName, fieldNum)
 	case apispec.TypeValue:
 		// vector<Value>: serialize each element as a submessage by recursing
 		// through writeValueReturnExpr on a per-element temporary. A sub
@@ -3312,6 +3379,57 @@ func writeVectorReturnExpr(ref apispec.TypeRef, fieldNum int, varName string) st
 	}
 	return fmt.Sprintf("// TODO: serialize vector<%s>", inner.Name)
 }
+
+// vectorHandsOverElements reports whether writing ref, a vector of handles,
+// hands each element over to the caller: a by-value vector is the dispatch
+// function's own, so its elements are moved to the heap (or, for
+// unique_ptr, released), and nothing else will free them. A referenced
+// vector lends its elements. shared_ptr elements are copied either way and
+// keep their own semantics. The proto marks such results
+// wasm_owned_result from this same decision.
+func vectorHandsOverElements(ref apispec.TypeRef) bool {
+	if ref.Kind != apispec.TypeVector || ref.Inner == nil || ref.IsRef || ref.IsPointer {
+		return false
+	}
+	inner := *ref.Inner
+	if inner.Kind != apispec.TypeHandle || inner.IsPointer {
+		return false
+	}
+	name := inner.Name
+	if name == "" {
+		name = inner.QualType
+	}
+	return !isSharedPointerType(cppTypeName(inner)) && !isSharedPointerType(name)
+}
+
+// resultHandsOverHandles reports whether a response field of type ref — a
+// return value, or an output parameter with its pointer stripped, as the
+// bridge writes it — hands the handles it carries over to the caller.
+func resultHandsOverHandles(ref apispec.TypeRef) bool {
+	if vec, ok := errorWrapperVectorPayload(ref); ok {
+		return vectorHandsOverElements(vec)
+	}
+	return vectorHandsOverElements(ref)
+}
+
+// errorWrapperVectorPayload returns the vector an ErrorTypes wrapper's
+// payload (`absl::StatusOr<std::vector<E>>`) is written as, from the
+// payload the parser classified into ref.Inner. A wrapper the caller only
+// refers to (`const StatusOr<...>&`, or a pointer) lends its elements.
+func errorWrapperVectorPayload(ref apispec.TypeRef) (apispec.TypeRef, bool) {
+	if ref.Inner == nil || ref.Inner.Kind != apispec.TypeVector {
+		return apispec.TypeRef{}, false
+	}
+	if _, ok := statusOrInnerType(ref); !ok {
+		return apispec.TypeRef{}, false
+	}
+	vec := *ref.Inner
+	if ref.IsRef || ref.IsPointer {
+		vec.IsRef = true
+	}
+	return vec, true
+}
+
 
 // writeValueReturnExpr emits C++ to serialize a POD/value struct return as
 // a nested submessage at fieldNum. It looks the class up in valueClasses to
@@ -5100,6 +5218,11 @@ func trampolineReturnSupported(t apispec.TypeRef) bool {
 	if isErrorOnlyReturnType(t) {
 		return true
 	}
+	if _, isVector := errorWrapperVectorPayload(t); isVector {
+		// writeStatusOrTrampolineRead reads one handle, but a vector
+		// payload arrives as a repeated field.
+		return false
+	}
 	if _, ok := statusOrInnerType(t); ok {
 		return true
 	}
@@ -5177,6 +5300,8 @@ func statusOrInnerType(t apispec.TypeRef) (string, bool) {
 // "const Type *", "std::unique_ptr<T>", "bool"); `varName` is the
 // local holding the wrapper. The success branch dereferences via
 // `*varName`, mirroring how absl::StatusOr exposes its payload.
+// isRef tells whether varName is bound to a wrapper that outlives the
+// call rather than being the dispatch function's own local.
 //
 // Returns "" if the inner type isn't recognised, in which case the
 // caller should fall back to emitting only the error branch (the
@@ -6424,10 +6549,11 @@ func writeGetterBody(b *strings.Builder, c *apispec.Class, f *apispec.Field, ind
 		// Vector fields: bind by const reference to avoid copying.
 		// Copying vectors of move-only elements (e.g., unique_ptr) is
 		// impossible; copying vectors of non-default-constructible types
-		// also fails. writeReturnExpr handles iteration — it works the
-		// same whether the source is by-value or by-reference.
+		// also fails. Handles to its elements borrow them from _self.
 		fmt.Fprintf(b, "%sconst auto& _result = _self->%s;\n", indent, f.Name)
-		fmt.Fprintf(b, "%s%s\n", indent, writeReturnExpr(f.Type, 1, "_result"))
+		fieldRef := f.Type
+		fieldRef.IsRef = true
+		fmt.Fprintf(b, "%s%s\n", indent, writeReturnExpr(fieldRef, 1, "_result"))
 	} else {
 		fmt.Fprintf(b, "%sauto _result = _self->%s;\n", indent, f.Name)
 		fmt.Fprintf(b, "%s%s\n", indent, writeReturnExpr(f.Type, 1, "_result"))

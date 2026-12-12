@@ -60,6 +60,14 @@ extend google.protobuf.FieldOptions {
   // `if <param> == N` for int, `if <param> == "x"` for string).
   // Required whenever `wasm_take_ownership_when` is set.
   string wasm_take_ownership_equals = 50021;
+
+  // Marks a response field whose handles the caller owns: the bridge
+  // allocated each one for this call (a by-value `std::vector<T>`'s
+  // elements moved to the heap, released `unique_ptr`s), and nothing
+  // else will free it. The result-side counterpart of
+  // `wasm_take_ownership`. The Go wrapper attaches the finalizer that
+  // frees each handle instead of tying it to the receiver's lifetime.
+  bool wasm_owned_result = 50022;
 }
 
 extend google.protobuf.ServiceOptions {
