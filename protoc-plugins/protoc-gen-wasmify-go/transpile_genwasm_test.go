@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/goccy/wasm2go/transpile"
 )
 
 // TestTranspileGenwasm drives the wasm2go transpiler through the plugin
@@ -82,5 +84,32 @@ func TestTranspileGenwasmSetsMem64(t *testing.T) {
 				t.Errorf("wasm2goMem64 = %v, want %v", wasm2goMem64, tc.want)
 			}
 		})
+	}
+}
+
+// The opt-in switches reach wasm2go's options only when the environment
+// turns them on; "0" and "false" are off, as the empty value is.
+func TestTranspilerOptionsSwitches(t *testing.T) {
+	switches := []struct {
+		env string
+		get func(*transpile.Options) bool
+	}{
+		{"WASM2GO_F16_TABLE", func(o *transpile.Options) bool { return o.F16Table }},
+		{"WASM2GO_STEP_BUDGET", func(o *transpile.Options) bool { return o.StepBudget }},
+		{"WASM2GO_FAST_MATH", func(o *transpile.Options) bool { return o.FastMath }},
+	}
+	for _, sw := range switches {
+		for value, want := range map[string]bool{"": false, "0": false, "false": false, "1": true} {
+			t.Run(sw.env+"="+value, func(t *testing.T) {
+				t.Setenv(sw.env, value)
+				var opts transpile.Options
+				if err := transpilerOptions(&opts); err != nil {
+					t.Fatal(err)
+				}
+				if got := sw.get(&opts); got != want {
+					t.Errorf("got %v, want %v", got, want)
+				}
+			})
+		}
 	}
 }
