@@ -47,13 +47,22 @@ func transpilerOptions(opts *transpile.Options) error {
 	// at the project root.
 	opts.AsmOverrides = os.Getenv("WASM2GO_ASM_OVERRIDES")
 	opts.FuseLoops = os.Getenv("WASM2GO_FUSE_LOOP") != ""
-	// The f16 table address is auto-detected by wasm2go v0.5.5+ (no
-	// address input exists anymore); the only knob left is the
-	// opt-out that disables the table-keyed rewrites outright.
-	switch os.Getenv("WASM2GO_NO_F16_TABLE") {
+	// The f16-table-keyed rewrites read the conversion instead of the
+	// module's f16->f32 table, so they are right only for a module whose
+	// table holds the IEEE conversion whenever it is read. wasm2go finds
+	// the table but cannot know that, so the project states it.
+	switch os.Getenv("WASM2GO_F16_TABLE") {
 	case "", "0", "false":
 	default:
-		opts.DisableF16Table = true
+		opts.F16Table = true
+	}
+	// The step budget: the generated code counts its steps, so that the
+	// host can bound them (SetStepLimit) and stop the guest from any
+	// goroutine (Interrupt), wherever it is running.
+	switch os.Getenv("WASM2GO_STEP_BUDGET") {
+	case "", "0", "false":
+	default:
+		opts.StepBudget = true
 	}
 	switch os.Getenv("WASM2GO_FAST_MATH") {
 	case "", "0", "false":
