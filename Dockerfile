@@ -20,7 +20,7 @@
 #      runtime install code becomes a no-op.
 #   6. wasmify CLI + protoc-gen-wasmify-go built from the repo source.
 
-FROM golang:1.25-bookworm AS gobuild
+FROM golang:1.26-bookworm AS gobuild
 WORKDIR /src
 COPY . .
 ENV CGO_ENABLED=0
@@ -60,7 +60,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 
 # Go toolchain. Copy the official image's tree wholesale so version
 # bumps mean changing one tag here, not maintaining an apt PPA.
-COPY --from=golang:1.25-bookworm /usr/local/go /usr/local/go
+COPY --from=golang:1.26-bookworm /usr/local/go /usr/local/go
 ENV GOROOT=/usr/local/go \
     GOPATH=/root/go \
     PATH=/usr/local/go/bin:/root/go/bin:/usr/local/bin:/usr/bin:/bin

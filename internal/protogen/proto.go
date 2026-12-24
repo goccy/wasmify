@@ -680,7 +680,13 @@ func collectReferencedHandleTypes(spec *apispec.APISpec, functions []apispec.Fun
 		if t.Kind == apispec.TypeHandle || t.Kind == apispec.TypeValue {
 			add(t.Name)
 		}
-		if t.Inner != nil && (t.Inner.Kind == apispec.TypeHandle || t.Inner.Kind == apispec.TypeValue) {
+		// Only a vector's elements are on the wire; any other template
+		// carries its first argument in Inner as well (see the parser).
+		if vec, ok := errorWrapperVectorPayload(t); ok {
+			t = vec
+		}
+		if t.Kind == apispec.TypeVector && t.Inner != nil &&
+			(t.Inner.Kind == apispec.TypeHandle || t.Inner.Kind == apispec.TypeValue) {
 			add(t.Inner.Name)
 		}
 	}
@@ -1504,7 +1510,7 @@ func writeRequestResponseWithName(b *strings.Builder, fn *apispec.Function, rpcN
 		fieldNum := 1
 		if fn.ReturnType.Kind != apispec.TypeVoid {
 			protoType := typeRefToProto(fn.ReturnType)
-			fmt.Fprintf(b, "  %s result = %d;\n", protoType, fieldNum)
+			fmt.Fprintf(b, "  %s result = %d%s;\n", protoType, fieldNum, ownedResultSuffix(fn.ReturnType))
 			fieldNum++
 		}
 		usedFields := map[string]bool{"error": true, "result": true}
@@ -1519,12 +1525,29 @@ func writeRequestResponseWithName(b *strings.Builder, fn *apispec.Function, rpcN
 				fieldName = "out_" + fieldName
 			}
 			usedFields[fieldName] = true
-			fmt.Fprintf(b, "  %s %s = %d;\n", protoType, fieldName, fieldNum)
+			fmt.Fprintf(b, "  %s %s = %d%s;\n", protoType, fieldName, fieldNum, ownedResultSuffix(outputParamResult(p.Type)))
 			fieldNum++
 		}
 		b.WriteString("  string error = 15;\n")
 		b.WriteString("}\n\n")
 	}
+}
+
+// outputParamResult is the type the bridge writes an output parameter as:
+// the callee filled the dispatch function's local, so it is written like a
+// by-value return (see writeFieldExpr).
+func outputParamResult(ref apispec.TypeRef) apispec.TypeRef {
+	ref.IsPointer, ref.IsRef = false, false
+	return ref
+}
+
+// ownedResultSuffix is the field option of a response field of type ref
+// whose handles the bridge hands over to the caller.
+func ownedResultSuffix(ref apispec.TypeRef) string {
+	if resultHandsOverHandles(ref) {
+		return " [(wasmify.wasm_owned_result) = true]"
+	}
+	return ""
 }
 
 // rpcEntry holds the resolved RPC name and optional original C++ name for a method.
@@ -1978,7 +2001,7 @@ func writeHandleService(b *strings.Builder, c *apispec.Class, allHandles map[str
 			fieldNum := 1
 			if m.ReturnType.Kind != apispec.TypeVoid {
 				protoType := typeRefToProto(m.ReturnType)
-				fmt.Fprintf(b, "  %s result = %d;\n", protoType, fieldNum)
+				fmt.Fprintf(b, "  %s result = %d%s;\n", protoType, fieldNum, ownedResultSuffix(m.ReturnType))
 				fieldNum++
 			}
 			usedFields := map[string]bool{"error": true, "result": true}
@@ -1992,7 +2015,7 @@ func writeHandleService(b *strings.Builder, c *apispec.Class, allHandles map[str
 					fieldName = "out_" + fieldName
 				}
 				usedFields[fieldName] = true
-				fmt.Fprintf(b, "  %s %s = %d;\n", protoType, fieldName, fieldNum)
+				fmt.Fprintf(b, "  %s %s = %d%s;\n", protoType, fieldName, fieldNum, ownedResultSuffix(outputParamResult(p.Type)))
 				fieldNum++
 			}
 			b.WriteString("  string error = 15;\n")
@@ -2053,6 +2076,12 @@ func mapNestedEnumToProtoEnum(name string) string {
 }
 
 func typeRefToProto(ref apispec.TypeRef) string {
+	// An ErrorTypes wrapper over a vector is `repeated E`, as for a plain
+	// vector return; the bridge writes it element by element. The parser
+	// makes a referenced wrapper a handle, hence before the kind switch.
+	if vec, ok := errorWrapperVectorPayload(ref); ok {
+		return typeRefToProto(vec)
+	}
 	switch ref.Kind {
 	case apispec.TypePrimitive:
 		return primitiveToPbType(ref.Name)
@@ -2138,21 +2167,7 @@ func typeRefToProto(ref apispec.TypeRef) string {
 		// standard `string error = 15` field on every callback
 		// response, so on the wire there's nothing to add.
 		if inner, ok := statusOrInnerType(ref); ok {
-			resolved := resolveTypeName(strings.TrimSpace(inner))
-			if resolved == "" {
-				resolved = inner
-			}
-			if messageNameMap != nil {
-				if name, exists := messageNameMap[resolved]; exists {
-					if isValidProtoIdent(name) {
-						return name
-					}
-				}
-			}
-			if name := protoMessageName(resolved); isValidProtoIdent(name) {
-				return name
-			}
-			return "bytes"
+			return statusOrPayloadProto(inner)
 		}
 		// Library-specific string aliases (ExtraStringTypes, e.g.
 		// absl::string_view, absl::Cord) that the parser doesn't
@@ -2222,6 +2237,26 @@ func typeRefToProto(ref apispec.TypeRef) string {
 	default:
 		return "bytes"
 	}
+}
+
+// statusOrPayloadProto is the proto type of a StatusOr-like wrapper's
+// payload T: T's message.
+func statusOrPayloadProto(inner string) string {
+	resolved := resolveTypeName(strings.TrimSpace(inner))
+	if resolved == "" {
+		resolved = inner
+	}
+	if messageNameMap != nil {
+		if name, exists := messageNameMap[resolved]; exists {
+			if isValidProtoIdent(name) {
+				return name
+			}
+		}
+	}
+	if name := protoMessageName(resolved); isValidProtoIdent(name) {
+		return name
+	}
+	return "bytes"
 }
 
 // primitiveToPbType maps C primitive type names to Protobuf types.
