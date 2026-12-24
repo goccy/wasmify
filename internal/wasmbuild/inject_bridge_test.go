@@ -525,3 +525,48 @@ func TestApplyEnvOverridesExtraCXXFlagsAndPrebuiltArchives(t *testing.T) {
 		}
 	}
 }
+
+// TestInjectBridgeSteps_ProjectRootSearchedFirst pins that the directory
+// holding wasmify.json leads the -iquote roots, so the bridge's
+// `#include "helper.h"` of a CustomBridgeHeaders entry cannot pick an
+// upstream helper.h. A quoted include searches every -iquote root before any
+// -I one, so leading the -iquote roots is enough.
+func TestInjectBridgeSteps_ProjectRootSearchedFirst(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "src")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.WriteFile(filepath.Join(srcDir, "api_bridge.cc"), []byte("// bridge"), 0o644)
+	projectRoot := filepath.Join(tmpDir, "project")
+
+	cfg := WasmConfig{
+		WasiSDKPath: "/opt/wasi-sdk",
+		Target:      "wasm32-wasi",
+		BuildDir:    tmpDir,
+		ProjectRoot: projectRoot,
+	}
+	steps := []WasmBuildStep{
+		{ID: 1, Type: buildjson.StepCompile, Args: []string{"-c", "-iquote", ".", "-iquote", "bazel-out/bin", "-I", "upstream/include", "test.cc"}, OutputFile: filepath.Join(tmpDir, "obj", "test.o")},
+		{ID: 2, Type: buildjson.StepLink, Args: []string{"-o", filepath.Join(tmpDir, "output", "out.wasm")}, OutputFile: filepath.Join(tmpDir, "output", "out.wasm")},
+	}
+
+	result := InjectBridgeSteps(steps, cfg, srcDir, nil)
+
+	var args []string
+	for _, s := range result {
+		if s.OutputFile == filepath.Join(tmpDir, "obj", "api_bridge.o") {
+			args = s.Args
+		}
+	}
+	if args == nil {
+		t.Fatal("api_bridge compile step not found")
+	}
+	var quoteRoots []string
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-iquote" {
+			quoteRoots = append(quoteRoots, args[i+1])
+		}
+	}
+	if len(quoteRoots) == 0 || quoteRoots[0] != projectRoot {
+		t.Errorf("the first -iquote root must be %s, got %v: %v", projectRoot, quoteRoots, args)
+	}
+}

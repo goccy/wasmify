@@ -46,7 +46,14 @@ func InjectBridgeSteps(steps []WasmBuildStep, cfg WasmConfig, bridgeDir string, 
 	// compiles run with the upstream build's workdir (not the repo root), so
 	// this is what lets a hand-written embedding header be found without the
 	// caller passing extra -I flags.
+	//
+	// The generated bridge includes a CustomBridgeHeaders entry by its
+	// declared, possibly short path, which an upstream header of the same name
+	// would otherwise shadow, so the project root leads the -iquote roots
+	// (searched before every -I one for a quoted include). Angled includes keep
+	// it last, as only the bridge's own quoted includes need it first.
 	if cfg.ProjectRoot != "" {
+		includeFlags = append([]string{"-iquote", cfg.ProjectRoot}, includeFlags...)
 		includeFlags = append(includeFlags, "-I", cfg.ProjectRoot)
 	}
 
