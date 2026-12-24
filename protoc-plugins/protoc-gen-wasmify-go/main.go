@@ -172,6 +172,11 @@ type fieldInfo struct {
 	// Go-side method wrapper must clear the arg's ptr after the invoke
 	// so the per-instance finalizer does not double-free.
 	takesOwnership bool
+	// ownedResult is true when the response field carries
+	// `[(wasmify.wasm_owned_result) = true]`: the bridge allocated each
+	// handle for this call and the caller owns it, so the wrapper gets
+	// the finalizer that frees it (it still keeps the receiver alive).
+	ownedResult bool
 	// takeOwnershipWhen names a sibling proto field whose runtime
 	// value selects ownership transfer. takeOwnershipEquals carries
 	// the JSON-encoded value the selector must take for ownership
@@ -750,6 +755,9 @@ func analyzeField(f *protogen.Field, handles map[string]msgInfo) fieldInfo {
 		if v, _ := proto.GetExtension(opts, wasmifyopts.E_WasmTakeOwnership).(bool); v {
 			fi.takesOwnership = true
 		}
+		if v, _ := proto.GetExtension(opts, wasmifyopts.E_WasmOwnedResult).(bool); v {
+			fi.ownedResult = true
+		}
 		if v, _ := proto.GetExtension(opts, wasmifyopts.E_WasmTakeOwnershipWhen).(string); v != "" {
 			fi.takeOwnershipWhen = v
 		}
@@ -1152,6 +1160,16 @@ func decodeChildHandle[T any](resp []byte, field uint32, owner any, ctor func(ui
 		}
 	}
 	return child
+}
+
+// ownHandle attaches the finalizer that frees a handle the caller owns
+// (a result marked wasm_owned_result) to v, a wrapper built without one:
+// an element resolved through resolveAbstractHandle, whose factories never
+// install it because most abstract results are views.
+func ownHandle(v any) {
+	if _, ok := v.(interface{ free() }); ok {
+		runtime.SetFinalizer(v, func(h interface{ free() }) { h.free() })
+	}
 }
 
 // decodeAbstractAs is the abstract-return counterpart of
@@ -3618,6 +3636,9 @@ func writeDecode(b *strings.Builder, result fieldInfo, ownerHandleName string) {
 			b.WriteString("\t\t\t\tresolved, _ := resolveAbstractHandle(p)\n")
 			ifaceType := strings.TrimPrefix(elemType, "[]")
 			fmt.Fprintf(b, "\t\t\t\tif v, ok := resolved.(%s); ok {\n", ifaceType)
+			if result.ownedResult {
+				b.WriteString("\t\t\t\t\townHandle(v)\n")
+			}
 			b.WriteString("\t\t\t\t\tif ka, okKA := v.(interface{ setKeepAlive(any) }); okKA { ka.setKeepAlive(h) }\n")
 			b.WriteString("\t\t\t\t\titems = append(items, v)\n")
 			b.WriteString("\t\t\t\t}\n")
@@ -3633,7 +3654,13 @@ func writeDecode(b *strings.Builder, result fieldInfo, ownerHandleName string) {
 			fmt.Fprintf(b, "\t\tif f == %d {\n", result.fieldNum)
 			b.WriteString("\t\t\tsub := pr.readSubmessage()\n")
 			b.WriteString("\t\t\tp := readHandlePtr(sub.data)\n")
-			fmt.Fprintf(b, "\t\t\tif p != 0 { child := new%sNoFinalizer(p); child.setKeepAlive(h); items = append(items, child) }\n", strings.TrimPrefix(elemType, "*"))
+			// An owned element still keeps the receiver alive: the object
+			// it was built from may hold raw pointers back into it.
+			ctor := "new" + strings.TrimPrefix(elemType, "*")
+			if !result.ownedResult {
+				ctor += "NoFinalizer"
+			}
+			fmt.Fprintf(b, "\t\t\tif p != 0 { child := %s(p); child.setKeepAlive(h); items = append(items, child) }\n", ctor)
 			b.WriteString("\t\t} else { pr.skip(w) }\n")
 			b.WriteString("\t}\n")
 			b.WriteString("\treturn items, nil\n")
