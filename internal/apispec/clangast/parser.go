@@ -1326,7 +1326,15 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 	// For short names that map to multiple enums (ambiguous), don't rewrite.
 	shortToQual := make(map[string]string)
 	shortCount := make(map[string]int)
+	// qualSet holds every spelling that names an enum. The value tells a
+	// fully qualified name (true) from the namespace-less form of a nested
+	// enum (false), which a spelling from the global scope cannot mean.
 	qualSet := make(map[string]bool)
+	addShorthand := func(name string) {
+		if _, ok := qualSet[name]; !ok {
+			qualSet[name] = false
+		}
+	}
 	// Proto-mangled enum names like "ns::ResolvedJoinScanEnums_JoinType"
 	// are exposed by the C++ class as a nested alias ("ns::ResolvedJoinScan
 	// ::JoinType" via `using`). Clang records the method's return type
@@ -1342,7 +1350,7 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 		// qualName="ns::ASTAlterIndexStatement::IndexType" gets the
 		// alias "ASTAlterIndexStatement::IndexType".
 		if ns, rest, ok := strings.Cut(qualName, "::"); ok && ns != "" && strings.Contains(rest, "::") {
-			qualSet[rest] = true
+			addShorthand(rest)
 		}
 		// Proto-mangled enums (ns::XEnums_Y) gain a nested-alias form
 		// (ns::X::Y) that the C++ class exposes via `using Y =
@@ -1364,7 +1372,7 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 		if _, short, ok := strings.Cut(prefix, "::"); ok && short != "" {
 			// With-namespace-stripped form: "ResolvedJoinScan::JoinType".
 			nestedShort := short + "::" + suffix
-			qualSet[nestedShort] = true
+			addShorthand(nestedShort)
 		}
 	}
 	for _, e := range spec.Enums {
@@ -1420,7 +1428,8 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 		if name == "" {
 			return false
 		}
-		return qualSet[name]
+		_, ok := qualSet[name]
+		return ok
 	}
 
 	// nestedToQualified picks the namespaced form of a nested-enum name
@@ -1451,6 +1460,16 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 
 	reclassify := func(ref *apispec.TypeRef) {
 		if ref == nil {
+			return
+		}
+		// A type spelled from the global scope (`::Status::Code`, `::Kind`)
+		// is that type and no other: it is an enum only when an enum has
+		// that very name, and no short form stands for one in a namespace.
+		if global, ok := strings.CutPrefix(bareTypeName(ref.QualType), "::"); ok {
+			if (ref.Kind == apispec.TypeHandle || ref.Kind == apispec.TypeValue) && qualSet[global] {
+				ref.Kind = apispec.TypeEnum
+				ref.Name = global
+			}
 			return
 		}
 		if ref.Kind == apispec.TypeHandle || ref.Kind == apispec.TypeValue {
@@ -3085,8 +3104,11 @@ func (p *Parser) classifyType(qualType string) apispec.TypeRef {
 	// an unqualified name, which alias tables keyed by short name could
 	// resolve to a namespace's own `Foo`. QualType keeps the spelling as
 	// written.
-	if rest, ok := strings.CutPrefix(t, "::"); ok && (strings.Contains(rest, "::") || isPrimitiveType(rest)) {
-		t = rest
+	// Template arguments do not qualify the template's own name.
+	if rest, ok := strings.CutPrefix(t, "::"); ok {
+		if name, _, _ := strings.Cut(rest, "<"); strings.Contains(name, "::") || isPrimitiveType(rest) {
+			t = rest
+		}
 	}
 	ref.Name = t
 
