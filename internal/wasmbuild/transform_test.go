@@ -3,6 +3,7 @@ package wasmbuild
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1186,5 +1187,63 @@ func TestCollectInputFilesTracksObjSuffixes(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("collectInputFiles = %v, want %v", got, want)
 		}
+	}
+}
+
+// A hermetic host toolchain (Bazel's toolchains_llvm on macOS) compiles
+// with its own resource directory and C++ standard library:
+//
+//	-B<toolchain>/bin/ -resource-dir <toolchain>/lib/clang/19
+//	-idirafter <toolchain>/lib/clang/19/include
+//	-nostdinc++ -cxx-isystem <sdk>/usr/include/c++/v1
+//
+// None of it applies to wasi-sdk's clang. -nostdinc++ in particular, left
+// in after its -cxx-isystem is dropped, hides every C++ header.
+func TestFilterCompileFlags_HostToolchainResourceDirAndStdlib(t *testing.T) {
+	const toolchain = "external/toolchains_llvm++llvm+llvm_toolchain_llvm"
+	args := []string{
+		"-B" + toolchain + "/bin/",
+		"-resource-dir", toolchain + "/lib/clang/19",
+		"-idirafter", toolchain + "/lib/clang/19/include",
+		"-nostdinc++",
+		"-cxx-isystem", "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1",
+		"-std=c++20",
+		"-iquote", ".",
+		"-isystem", "external/icu/include",
+		"-idirafter", "third_party/fallback/include",
+		"-I" + toolchain + "/lib/clang/19/include/extra",
+		"-c", "a.cc",
+	}
+
+	got := filterCompileFlags(args)
+
+	want := []string{
+		"-std=c++20",
+		"-iquote", ".",
+		"-isystem", "external/icu/include",
+		"-idirafter", "third_party/fallback/include",
+		"-c", "a.cc",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("filterCompileFlags:\n got  %q\n want %q", got, want)
+	}
+}
+
+// The joined spelling of -resource-dir is dropped with the headers below it,
+// and a directory that merely shares the resource directory's name prefix
+// is kept.
+func TestFilterCompileFlags_JoinedResourceDir(t *testing.T) {
+	args := []string{
+		"-resource-dir=/opt/llvm/lib/clang/19",
+		"-isystem", "/opt/llvm/lib/clang/19/include",
+		"-isystem", "/opt/llvm/lib/clang/190/include",
+		"-c", "a.cc",
+	}
+
+	got := filterCompileFlags(args)
+
+	want := []string{"-isystem", "/opt/llvm/lib/clang/190/include", "-c", "a.cc"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("filterCompileFlags:\n got  %q\n want %q", got, want)
 	}
 }

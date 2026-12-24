@@ -41,6 +41,10 @@ type Node struct {
 	FixedUnderlying     *Type           `json:"fixedUnderlyingType,omitempty"`
 	// ExplicitlyDeleted is true for `= delete` methods/constructors.
 	ExplicitlyDeleted bool `json:"explicitlyDeleted,omitempty"`
+	// Init is the initialization style of a variable declaration ("c",
+	// "call" or "list"). On a ParmVarDecl it is present exactly when the
+	// parameter has a default argument.
+	Init string `json:"init,omitempty"`
 	// ParentDeclContextID identifies the enclosing declaration context (e.g., outer class)
 	// for out-of-line nested class definitions like `class Outer::Nested final {...}`.
 	// When present, the parent's qualified name should be used as the namespace.
@@ -1322,7 +1326,15 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 	// For short names that map to multiple enums (ambiguous), don't rewrite.
 	shortToQual := make(map[string]string)
 	shortCount := make(map[string]int)
+	// qualSet holds every spelling that names an enum. The value tells a
+	// fully qualified name (true) from the namespace-less form of a nested
+	// enum (false), which a spelling from the global scope cannot mean.
 	qualSet := make(map[string]bool)
+	addShorthand := func(name string) {
+		if _, ok := qualSet[name]; !ok {
+			qualSet[name] = false
+		}
+	}
 	// Proto-mangled enum names like "ns::ResolvedJoinScanEnums_JoinType"
 	// are exposed by the C++ class as a nested alias ("ns::ResolvedJoinScan
 	// ::JoinType" via `using`). Clang records the method's return type
@@ -1338,7 +1350,7 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 		// qualName="ns::ASTAlterIndexStatement::IndexType" gets the
 		// alias "ASTAlterIndexStatement::IndexType".
 		if ns, rest, ok := strings.Cut(qualName, "::"); ok && ns != "" && strings.Contains(rest, "::") {
-			qualSet[rest] = true
+			addShorthand(rest)
 		}
 		// Proto-mangled enums (ns::XEnums_Y) gain a nested-alias form
 		// (ns::X::Y) that the C++ class exposes via `using Y =
@@ -1360,7 +1372,7 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 		if _, short, ok := strings.Cut(prefix, "::"); ok && short != "" {
 			// With-namespace-stripped form: "ResolvedJoinScan::JoinType".
 			nestedShort := short + "::" + suffix
-			qualSet[nestedShort] = true
+			addShorthand(nestedShort)
 		}
 	}
 	for _, e := range spec.Enums {
@@ -1416,7 +1428,8 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 		if name == "" {
 			return false
 		}
-		return qualSet[name]
+		_, ok := qualSet[name]
+		return ok
 	}
 
 	// nestedToQualified picks the namespaced form of a nested-enum name
@@ -1447,6 +1460,16 @@ func postProcessEnumTypes(spec *apispec.APISpec, allowShortNamePromotion bool) {
 
 	reclassify := func(ref *apispec.TypeRef) {
 		if ref == nil {
+			return
+		}
+		// A type spelled from the global scope (`::Status::Code`, `::Kind`)
+		// is that type and no other: it is an enum only when an enum has
+		// that very name, and no short form stands for one in a namespace.
+		if global, ok := strings.CutPrefix(bareTypeName(ref.QualType), "::"); ok {
+			if (ref.Kind == apispec.TypeHandle || ref.Kind == apispec.TypeValue) && qualSet[global] {
+				ref.Kind = apispec.TypeEnum
+				ref.Name = global
+			}
 			return
 		}
 		if ref.Kind == apispec.TypeHandle || ref.Kind == apispec.TypeValue {
@@ -2147,7 +2170,7 @@ func (p *Parser) walk(node *Node, namespace string, inTargetFile bool, parentFil
 		if e != nil {
 			e.SourceFile = p.sourceFileFor(nodeFile)
 			e.Comment = extractComment(node)
-			p.spec.Enums = append(p.spec.Enums, *e)
+			p.addEnum(*e)
 		}
 
 	case "TypedefDecl", "TypeAliasDecl":
@@ -2249,7 +2272,8 @@ func (p *Parser) parseFunction(node *Node, namespace string) *apispec.Function {
 		child := &node.Inner[i]
 		if child.Kind == "ParmVarDecl" {
 			param := apispec.Param{
-				Name: child.Name,
+				Name:       child.Name,
+				HasDefault: child.Init != "",
 			}
 			if child.Type != nil {
 				param.Type = p.classifyTypeFromNode(child.Type)
@@ -2458,12 +2482,18 @@ func (p *Parser) parseClass(node *Node, namespace string) {
 				}
 				continue
 			}
-			if memberAccess(child) != "public" {
+			// A non-public method is recorded only when its declaration
+			// takes part in virtual dispatch. A subclass must override a
+			// protected or private pure virtual to be instantiable, and a
+			// non-public override ends the pure virtual it implements, so
+			// both decide what a subclass has to provide.
+			access := memberAccess(child)
+			if access != "public" && !declaresVirtualDispatch(child) {
 				continue
 			}
 			method := p.parseFunctionAsMethod(child, qualName)
 			if method != nil {
-				method.Access = "public"
+				method.Access = access
 				method.Comment = extractComment(child)
 				cls.Methods = append(cls.Methods, *method)
 			}
@@ -2514,7 +2544,7 @@ func (p *Parser) parseClass(node *Node, namespace string) {
 			if child.Name != "" && !child.IsImplicit && memberAccess(child) == "public" {
 				e := p.parseEnum(child, qualName)
 				if e != nil {
-					p.spec.Enums = append(p.spec.Enums, *e)
+					p.addEnum(*e)
 				}
 			}
 		}
@@ -2743,6 +2773,19 @@ func constructorKind(node *Node) string {
 		}
 		return "default"
 	}
+	// A constructor whose every parameter has a default argument can be
+	// called with none, which makes it the class's default constructor:
+	// `explicit ValueContent(int64_t value = 0, int32_t extended_value = 0)`.
+	allDefaulted := true
+	for _, param := range params {
+		if param.Init == "" {
+			allDefaulted = false
+			break
+		}
+	}
+	if allDefaulted {
+		return "default"
+	}
 	if len(params) == 1 && params[0].Type != nil {
 		qt := params[0].Type.QualType
 		// Copy ctor: const Foo & or Foo const &
@@ -2791,12 +2834,31 @@ func (p *Parser) resolveQualName(name, currentNamespace string) string {
 	return name
 }
 
+// hasAttr reports whether the declaration carries an attribute node of the
+// given kind (e.g. "FinalAttr" for `final`, "OverrideAttr" for `override`).
+func hasAttr(node *Node, kind string) bool {
+	for i := range node.Inner {
+		if node.Inner[i].Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// declaresVirtualDispatch reports whether a method declaration says, by
+// itself, that the method is virtual: `virtual`, `= 0`, `override` or
+// `final`. An override spelled with none of them is not recognised.
+func declaresVirtualDispatch(node *Node) bool {
+	return node.IsVirtual || node.IsPure || hasAttr(node, "OverrideAttr") || hasAttr(node, "FinalAttr")
+}
+
 func (p *Parser) parseFunctionAsMethod(node *Node, className string) *apispec.Function {
 	fn := &apispec.Function{
 		Name:          node.Name,
 		QualName:      className + "::" + node.Name,
 		IsVirtual:     node.IsVirtual || node.IsPure,
 		IsPureVirtual: node.IsPure,
+		IsFinal:       hasAttr(node, "FinalAttr"),
 	}
 
 	// Check if const method from type
@@ -2825,7 +2887,8 @@ func (p *Parser) parseFunctionAsMethod(node *Node, className string) *apispec.Fu
 		child := &node.Inner[i]
 		if child.Kind == "ParmVarDecl" {
 			param := apispec.Param{
-				Name: child.Name,
+				Name:       child.Name,
+				HasDefault: child.Init != "",
 			}
 			if child.Type != nil {
 				param.Type = p.classifyTypeFromNode(child.Type)
@@ -2835,6 +2898,25 @@ func (p *Parser) parseFunctionAsMethod(node *Node, className string) *apispec.Fu
 	}
 
 	return fn
+}
+
+// addEnum records an enum declaration. An enum may be declared more than
+// once: `enum E : int;` (an opaque declaration, which protoc writes at the
+// top of a generated header for every enum of the file) names the same enum
+// as the later `enum E : int { ... };`. The declaration that lists the
+// enumerators is the one kept, whichever comes first.
+func (p *Parser) addEnum(e apispec.Enum) {
+	for i := range p.spec.Enums {
+		existing := &p.spec.Enums[i]
+		if existing.QualName != e.QualName {
+			continue
+		}
+		if len(existing.Values) == 0 && len(e.Values) > 0 {
+			*existing = e
+		}
+		return
+	}
+	p.spec.Enums = append(p.spec.Enums, e)
 }
 
 func (p *Parser) parseEnum(node *Node, namespace string) *apispec.Enum {
@@ -3022,8 +3104,11 @@ func (p *Parser) classifyType(qualType string) apispec.TypeRef {
 	// an unqualified name, which alias tables keyed by short name could
 	// resolve to a namespace's own `Foo`. QualType keeps the spelling as
 	// written.
-	if rest, ok := strings.CutPrefix(t, "::"); ok && (strings.Contains(rest, "::") || isPrimitiveType(rest)) {
-		t = rest
+	// Template arguments do not qualify the template's own name.
+	if rest, ok := strings.CutPrefix(t, "::"); ok {
+		if name, _, _ := strings.Cut(rest, "<"); strings.Contains(name, "::") || isPrimitiveType(rest) {
+			t = rest
+		}
 	}
 	ref.Name = t
 

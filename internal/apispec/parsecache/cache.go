@@ -40,7 +40,11 @@ import (
 // 2: the parser fills TypeRef.Inner with a class template's first type
 // argument; a cached batch without it would make gen-proto collapse an
 // ErrorTypes wrapper's vector payload.
-const SchemaVersion = 2
+//
+// 3: the spec records final methods, defaulted parameters and the
+// non-public methods that take part in virtual dispatch; without them the
+// callback trampolines and omitted trailing parameters come out wrong.
+const SchemaVersion = 3
 
 // WasmifyVersionForTest, when non-empty, is the wasmify version string
 // hashed into every cache key. Production callers leave it empty and

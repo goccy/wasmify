@@ -627,6 +627,7 @@ func isCPPCompiler(name string) bool {
 
 // filterCompileFlags removes native-specific flags from compile arguments.
 func filterCompileFlags(args []string) []string {
+	hostResourceDir := resourceDirOf(args)
 	var result []string
 	skipNext := false
 	for i, arg := range args {
@@ -647,9 +648,62 @@ func filterCompileFlags(args []string) []string {
 			continue
 		}
 
+		// The host compiler's builtin headers (<resource-dir>/include)
+		// belong to the compiler that was replaced, like the resource
+		// directory itself: wasi-sdk's clang has its own.
+		if dir, separate, ok := includeDirOf(args, i); ok && isInsideDir(dir, hostResourceDir) {
+			skipNext = separate
+			continue
+		}
+
 		result = append(result, arg)
 	}
 	return result
+}
+
+// resourceDirOf returns the directory a compile command names with
+// -resource-dir (either spelling), or "" when it names none.
+func resourceDirOf(args []string) string {
+	for i, arg := range args {
+		if arg == "-resource-dir" && i+1 < len(args) {
+			return args[i+1]
+		}
+		if dir, ok := strings.CutPrefix(arg, "-resource-dir="); ok {
+			return dir
+		}
+	}
+	return ""
+}
+
+// includeDirOf reports the directory named by the include-path flag at
+// args[i]. separate is true when the directory is the next argument
+// ("-isystem dir") rather than joined to the flag ("-Idir").
+func includeDirOf(args []string, i int) (dir string, separate, ok bool) {
+	for _, flag := range []string{"-idirafter", "-isystem", "-iquote", "-I"} {
+		if args[i] == flag {
+			if i+1 < len(args) {
+				return args[i+1], true, true
+			}
+			return "", false, false
+		}
+		if dir, joined := strings.CutPrefix(args[i], flag); joined {
+			return dir, false, true
+		}
+	}
+	return "", false, false
+}
+
+// isInsideDir reports whether path is parent or lies below it. An empty
+// parent contains nothing.
+func isInsideDir(path, parent string) bool {
+	if parent == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func shouldRemoveCompileFlag(flag string) bool {
@@ -661,7 +715,12 @@ func shouldRemoveCompileFlag(flag string) bool {
 		"-fstack-protector", "-fstack-protector-strong", "-fstack-protector-all",
 		"-no-canonical-prefixes",
 		"-Wprivate-header",
-		"-fno-cxx-modules":
+		"-fno-cxx-modules",
+		// -nostdinc++ comes with the host's own C++ standard library
+		// directory (-cxx-isystem, or -isystem into the host toolchain),
+		// which is dropped or shadowed here. Kept, it would also hide
+		// the libc++ of wasi-sdk, leaving no <map> at all.
+		"-nostdinc++":
 		return true
 	}
 	// Flags that take a separate argument. Host-SDK paths
@@ -670,7 +729,10 @@ func shouldRemoveCompileFlag(flag string) bool {
 	// at the wrong sysroot if left in.
 	switch flag {
 	case "-MF", "-MT", "-MQ", "-Xclang",
-		"-isysroot", "-cxx-isystem":
+		"-isysroot", "-cxx-isystem",
+		// The host compiler's resource directory holds the builtin
+		// headers of that compiler's version, not of wasi-sdk's clang.
+		"-resource-dir":
 		return true
 	}
 	return false
@@ -690,6 +752,10 @@ func shouldRemoveCompileFlagPrefix(flag string) bool {
 		"-frandom-seed=",
 		"-stdlib=",
 		"-MF",
+		"-resource-dir=",
+		// -B<dir> names where the driver finds the host toolchain's
+		// own programs and files.
+		"-B",
 	}
 	for _, p := range prefixes {
 		if strings.HasPrefix(flag, p) {
@@ -724,7 +790,7 @@ func shouldRemoveCompileFlagPrefix(flag string) bool {
 func flagTakesArg(flag string) bool {
 	switch flag {
 	case "-MF", "-MT", "-MQ", "-arch", "-Xclang",
-		"-isysroot", "-cxx-isystem":
+		"-isysroot", "-cxx-isystem", "-resource-dir":
 		return true
 	}
 	return false
