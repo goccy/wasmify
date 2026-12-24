@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -255,6 +258,14 @@ type Parser struct {
 	spec        *apispec.APISpec
 	headerFile  string                    // single header (legacy, for backward compat)
 	headerFiles map[string]bool           // set of target header file paths
+	// targetRecords maps each target header's canonical path to the name
+	// its declarations record as SourceFile ("" keeps the reported path),
+	// and recordNames holds those names, which a committed SourceFile is
+	// matched against later. resolvedFiles memoises resolveTarget per file
+	// string clang reported.
+	targetRecords map[string]string
+	recordNames   map[string]bool
+	resolvedFiles map[string]targetMatch
 	classes     map[string]*apispec.Class // qualName -> Class for dedup
 	// allowedExternalClasses lists fully-qualified class names whose
 	// declarations the parser keeps even when their source file is
@@ -364,10 +375,17 @@ func newParser(headerFiles []string) *Parser {
 		sourceFile = headerFiles[0]
 		singleHeader = headerFiles[0]
 	}
+	targets := make(map[string]string, len(headerFiles))
+	for _, f := range headerFiles {
+		targets[canonicalHeaderPath(f)] = ""
+	}
 	return &Parser{
 		spec:                   &apispec.APISpec{SourceFile: normalizeSourceFile(sourceFile)},
 		headerFile:             singleHeader,
 		headerFiles:            hf,
+		targetRecords:          targets,
+		recordNames:            make(map[string]bool),
+		resolvedFiles:          make(map[string]targetMatch),
 		classes:                make(map[string]*apispec.Class),
 		classIDs:               make(map[string]string),
 		classParentIDs:         make(map[string]string),
@@ -554,18 +572,96 @@ func (p *Parser) expandAllowedExternalClassesTransitively() {
 	}
 }
 
-// matchesTarget checks if a file path matches any of the target header files.
-func (p *Parser) matchesTarget(file string) bool {
-	if p.headerFile != "" {
-		return matchesHeaderFile(file, p.headerFile)
-	}
-	// Check against all target headers
-	for hf := range p.headerFiles {
-		if matchesHeaderFile(file, hf) {
-			return true
+// targetMatch is what resolveTarget found for a file: whether it is a
+// target header, and the name its declarations record ("" for the path
+// clang reported).
+type targetMatch struct {
+	ok     bool
+	record string
+}
+
+// setRecords gives target headers the names their declarations record.
+// A record for a header outside headerFiles is ignored: one map may serve
+// every batch, and a header of another batch must not become a target.
+// Two spellings of one header (a symlink) share a canonical path; sorting
+// keeps which record wins stable across runs.
+func (p *Parser) setRecords(records map[string]string) {
+	for _, header := range slices.Sorted(maps.Keys(records)) {
+		record := records[header]
+		key := canonicalHeaderPath(header)
+		if _, ok := p.targetRecords[key]; !ok {
+			continue
+		}
+		p.targetRecords[key] = record
+		if record != "" {
+			p.recordNames[record] = true
 		}
 	}
-	return false
+}
+
+// resolveTarget decides, once per file string, whether a file clang
+// reported is one of the target headers and what its declarations record.
+// keeping a declaration and naming its file must agree, so both come from
+// here. clang reports a header by the spelling it was reached through
+// (`extra/../helper.h`, a symlinked directory), so the file is compared in
+// canonical form first, which also pairs a Bazel execroot spelling (a
+// symlink into the sources) with the project's; the suffix match stays as
+// the fallback for discovered headers.
+func (p *Parser) resolveTarget(file string) targetMatch {
+	if m, ok := p.resolvedFiles[file]; ok {
+		return m
+	}
+	var m targetMatch
+	if record, ok := p.targetRecords[canonicalHeaderPath(file)]; ok {
+		m = targetMatch{ok: true, record: record}
+	} else if p.recordNames[file] {
+		// A SourceFile already replaced by its record.
+		m = targetMatch{ok: true, record: file}
+	} else {
+		// The suffix match is for discovered headers only. A header given
+		// a record is matched by its file: two path components in common
+		// would tie a dependency's src/util.h to a custom src/util.h and
+		// record its declarations under the custom header's name.
+		for hf := range p.headerFiles {
+			// The string match first: canonicalHeaderPath stats every path
+			// component, and most files clang reports match no header.
+			if matchesHeaderFile(file, hf) && p.targetRecords[canonicalHeaderPath(hf)] == "" {
+				m.ok = true
+				break
+			}
+		}
+	}
+	p.resolvedFiles[file] = m
+	return m
+}
+
+// matchesTarget checks if a file path matches any of the target header files.
+func (p *Parser) matchesTarget(file string) bool {
+	return p.resolveTarget(file).ok
+}
+
+// sourceFileFor is the SourceFile of a declaration clang reported in file.
+func (p *Parser) sourceFileFor(file string) string {
+	if m := p.resolveTarget(file); m.record != "" {
+		return m.record
+	}
+	return normalizeSourceFile(file)
+}
+
+// canonicalHeaderPath is the absolute, cleaned, symlink-resolved form of a
+// header path. A relative path is taken against the working directory,
+// which is clang's as well.
+func canonicalHeaderPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return filepath.Clean(path)
 }
 
 // Parse extracts API information from the clang AST root node (in-memory).
@@ -1455,9 +1551,30 @@ func ParseStreamMulti(r io.Reader, headerFiles []string) (*apispec.APISpec, erro
 // outside the project header set. Pass nil to fall back to the
 // project-only filter.
 func ParseStreamMultiWithOptions(r io.Reader, headerFiles []string, allowedExternalClasses []string) (*apispec.APISpec, error) {
+	return ParseStreamWithOptions(r, headerFiles, ParseOptions{AllowedExternalClasses: allowedExternalClasses})
+}
+
+// ParseOptions are the options of ParseStreamWithOptions.
+type ParseOptions struct {
+	// AllowedExternalClasses lists fully-qualified class names to keep
+	// even when declared outside the target headers.
+	AllowedExternalClasses []string
+	// Records maps a target header, as given in headerFiles, to the name
+	// its declarations record as their SourceFile in place of the path
+	// clang reports. A header without an entry keeps the reported path.
+	Records map[string]string
+}
+
+// ParseStreamWithOptions parses clang's AST of an umbrella header, keeping
+// the declarations of headerFiles.
+func ParseStreamWithOptions(r io.Reader, headerFiles []string, opts ParseOptions) (*apispec.APISpec, error) {
 	p := newParser(headerFiles)
-	if len(allowedExternalClasses) > 0 {
-		p.SetAllowedExternalClasses(allowedExternalClasses)
+	if len(opts.AllowedExternalClasses) > 0 {
+		p.SetAllowedExternalClasses(opts.AllowedExternalClasses)
+	}
+	p.setRecords(opts.Records)
+	if len(headerFiles) == 1 {
+		p.spec.SourceFile = p.sourceFileFor(headerFiles[0])
 	}
 
 	dec := json.NewDecoder(r)
@@ -1986,7 +2103,7 @@ func (p *Parser) walk(node *Node, namespace string, inTargetFile bool, parentFil
 		}
 		fn := p.parseFunction(node, namespace)
 		if fn != nil {
-			fn.SourceFile = normalizeSourceFile(nodeFile)
+			fn.SourceFile = p.sourceFileFor(nodeFile)
 			fn.Comment = extractComment(node)
 			p.spec.Functions = append(p.spec.Functions, *fn)
 		}
@@ -2011,7 +2128,7 @@ func (p *Parser) walk(node *Node, namespace string, inTargetFile bool, parentFil
 		}
 		if cls, ok := p.classes[qualName]; ok {
 			if cls.SourceFile == "" {
-				cls.SourceFile = normalizeSourceFile(nodeFile)
+				cls.SourceFile = p.sourceFileFor(nodeFile)
 			}
 			if cls.Comment == "" {
 				cls.Comment = extractComment(node)
@@ -2027,7 +2144,7 @@ func (p *Parser) walk(node *Node, namespace string, inTargetFile bool, parentFil
 		}
 		e := p.parseEnum(node, namespace)
 		if e != nil {
-			e.SourceFile = normalizeSourceFile(nodeFile)
+			e.SourceFile = p.sourceFileFor(nodeFile)
 			e.Comment = extractComment(node)
 			p.spec.Enums = append(p.spec.Enums, *e)
 		}
